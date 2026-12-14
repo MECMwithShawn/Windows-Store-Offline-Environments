@@ -286,6 +286,10 @@ StoreDownloads\
 
 ---
 
+## Video companion guides
+
+Step-by-step guides, copy-paste commands and the `PackageManifest.ps1` hash helper for the MECM with Shawn video series live in [docs/video-guides](docs/video-guides/README.md).
+
 ## License
 
 MIT - see [LICENSE](LICENSE).
