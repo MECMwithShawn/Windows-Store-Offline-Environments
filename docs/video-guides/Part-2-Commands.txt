@@ -15,8 +15,16 @@ Get-ChildItem "$dir\*" -Include *.appx,*.msix,*.appxbundle,*.msixbundle | Get-Au
 3) Record SHA-256 hashes before transfer, then verify after
 & 'C:\StoreApps\PackageManifest.ps1' -Mode Create -Directory $dir
 (Get-FileHash (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash
-# record that hash through a separate channel; on the far side, point $dir at the received folder:
-& 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
+# Record that digest through an independently authenticated channel.
+# On the receiving computer, set $dir to the received folder. Do NOT run Create there.
+& {
+    $expected = (Read-Host 'Paste the trusted SHA-256 digest recorded before transfer').Trim()
+    if ($expected -notmatch '^[A-Fa-f0-9]{64}$') { throw 'Missing or invalid trusted manifest digest. Stop; do not publish.' }
+    $received = (Get-FileHash -LiteralPath (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($received -ne $expected) { throw 'Manifest digest mismatch. Stop; do not publish.' }
+    & 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
+}
+# Continue to step 4 only if Verify reports success.
 
 4) Publish the upgrade (site server, publish from the verified folder)
 .\Publish-MECMStoreApp.ps1 -PackagePath $dir -WhatIf
