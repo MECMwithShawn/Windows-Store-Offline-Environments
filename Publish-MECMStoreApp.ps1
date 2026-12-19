@@ -12,91 +12,24 @@
     sequenced in the correct install order (frameworks first, main apps last).
     Supports processing single or multiple downloaded applications in batch.
 
-.NOTES
-    Release v2.2
 
-    v2.2 - Framework applications detect "this version or newer".
-      Framework applications (VCLibs, .NET Native, UI.Xaml, WindowsAppRuntime)
-      are created with one PowerShell deployment type that is compliant when the
-      staged version or newer is provisioned for all users, instead of the native
-      AppX deployment type and its exact-version detection. A device that already
-      had a newer framework failed the native type with 0x800700B7 and stopped the
-      Application Group. -UpdateExisting converts an existing framework
-      application; -FrameworkExactVersionOnly keeps the v2.1 behaviour.
-
-    v2.1 - Version upgrades are no longer silent.
-      Applications are named by package identity with no version, so a newer
-      build matches the application created from the older one. Previously the
-      publisher printed "Reusing" in green and changed nothing: content landed
-      on the share while the deployment type still pointed at the old package,
-      so devices kept receiving the OLD version with no indication anything was
-      outstanding. It now compares the staged version against the published
-      SoftwareVersion, and either updates in place with -UpdateExisting or
-      reports the mismatch and repeats it in an ACTION REQUIRED summary.
-
-.PARAMETER PackagePath
-    Local or UNC directory containing downloaded app packages. If omitted, the
-    script prompts or auto-discovers packages in .\StoreDownloads.
-
-.PARAMETER All
-    Switch to automatically batch-process all applications discovered in .\StoreDownloads.
-
-.PARAMETER ContentShare
-    Target UNC root share where MECM package folders will be hosted.
-    Defaults to '\\<ServerName>\Software\Microsoft\Windows Store Apps'.
-    Packages are staged into '<AppName>\v.<Version>' subfolders.
-    Before staging, the script verifies the required SMB share permissions and
-    prompts before granting any missing entries.
-
-.PARAMETER SiteCode
-    The 3-letter MECM Site Code (e.g. 'PS1'). If omitted, the script attempts
-    to auto-detect it from current PSDrives or registry.
-
-.PARAMETER SiteServer
-    The SMS Provider / Site Server FQDN. Defaults to 'localhost'.
-
-.PARAMETER AdminConsolePath
-    Optional path to the installed ConfigMgr Admin Console bin directory. When
-    supplied, this path takes precedence over registry and fixed-drive discovery.
-
-.PARAMETER AppGroupName
-    Custom name for the MECM Application Group. Defaults to
-    '<App Name> <Version> - Application Group'.
-
-.PARAMETER Arch
-    Target architecture filter: x64 (default), all, arm64, x86.
-
-.PARAMETER UpdateExisting
-    When the application already exists at a DIFFERENT version, update its
-    deployment type content location and SoftwareVersion in place instead of
-    reporting the mismatch and leaving MECM untouched. Redistribute content
-    afterwards so distribution points serve the new package.
-
-.PARAMETER DistributeContent
-    Switch to automatically distribute the created applications and group to
-    Distribution Points.
-
-.PARAMETER DPGroupName
-    Optional Distribution Point Group name for content distribution.
-
-.PARAMETER WhatIf
-    Previews actions without making changes in MECM or file system.
-
+    Keep StorePackage.ps1 and docs/video-guides/PackageManifest.ps1 with this script.
+    Use one verified release per folder. No shares or permissions are created.
+.PARAMETER ManifestHash
+    Trusted SHA-256 of manifest-sha256.csv from the connected PC. Required for
+    publication. For -All supply an array of approved hashes.
+.PARAMETER ConvertDeploymentType
+    Explicitly convert a single toolkit-owned native type to script detection.
+    This does not authorize a version change. Use -UpdateExisting for upgrades.
 .EXAMPLE
-    .\Publish-MECMStoreApp.ps1
-
+    .\Publish-MECMStoreApp.ps1 -PackagePath $release -WhatIf
 .EXAMPLE
-    # Batch process all discovered apps in StoreDownloads:
-    .\Publish-MECMStoreApp.ps1 -All
-
-.EXAMPLE
-    .\Publish-MECMStoreApp.ps1 -PackagePath ".\StoreDownloads\Windows Terminal\3001.24.11911.0" `
-                               -ContentShare "\\CM01\Software\Microsoft\Windows Store Apps" `
-                               -SiteCode "PS1"
+    .\Publish-MECMStoreApp.ps1 -PackagePath $release -ContentShare $share -ManifestHash $trusted
 #>
-
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess=$true)]
 param(
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string[]]$ManifestHash,
+    [switch]$ConvertDeploymentType,
     [Parameter(Position = 0)]
     [string]$PackagePath,
 
@@ -113,16 +46,10 @@ param(
 
     [string]$AppGroupName,
 
-    [ValidateSet('x64', 'all', 'x86', 'arm64', 'neutral')]
+    [ValidateSet('x64', 'x86', 'arm64')]
     [string]$Arch = 'x64',
 
     [switch]$DistributeContent,
-
-    # Applications are named by package identity with no version, so re-running
-    # after downloading a newer build matches the application created from the
-    # OLD one. Without this switch the version difference is reported loudly and
-    # nothing is changed; with it, the deployment type's content location and the
-    # application's SoftwareVersion are updated in place.
     [switch]$UpdateExisting,
 
     [string]$DPGroupName,
@@ -151,270 +78,7 @@ if ((Get-Location).Provider.Name -ne 'FileSystem') {
     Set-Location -LiteralPath $fsStart
 }
 
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "     MECM Store App & Application Group Automator         " -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
-
-# ------------------------------------------------------------------------------
-# 1. Helper Functions: Package Identity Parser & Tier Sequencing
-# ------------------------------------------------------------------------------
-function Get-AppxPackageIdentity {
-    param([string]$FileName)
-    $baseName = $FileName -replace '\.(appx|appxbundle|msix|msixbundle|eappx|eappxbundle|emsix|emsixbundle)$', ''
-    $parts = $baseName -split '_'
-    if ($parts.Count -ge 5) {
-        $publisherId = $parts[-1]
-        $resourceId  = $parts[-2]
-        $archToken   = $parts[-3].ToLowerInvariant()
-        $version     = $parts[-4]
-        $pkgName     = ($parts[0..($parts.Count - 5)]) -join '_'
-        $verObj      = try { [version]$version } catch { [version]'0.0.0.0' }
-        [pscustomobject]@{
-            PackageName  = $pkgName
-            Version      = $version
-            VersionObj   = $verObj
-            Architecture = $archToken
-            ResourceId   = $resourceId
-            PublisherId  = $publisherId
-            IsValid      = $true
-        }
-    } else {
-        $archToken = 'unknown'
-        foreach ($token in $parts) {
-            $t = $token.ToLowerInvariant()
-            if ($t -in 'x64', 'x86', 'arm', 'arm64', 'neutral') {
-                $archToken = $t
-                break
-            }
-        }
-        $version = if ($baseName -match '(\d+\.\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0.0' }
-        $verObj = try { [version]$version } catch { [version]'0.0.0.0' }
-        [pscustomobject]@{
-            PackageName  = $baseName
-            Version      = $version
-            VersionObj   = $verObj
-            Architecture = $archToken
-            ResourceId   = ''
-            PublisherId  = ''
-            IsValid      = $false
-        }
-    }
-}
-
-function Get-PackageTier {
-    param([string]$PackageName)
-    # Tier 1: Core C/C++ runtimes
-    if ($PackageName -match '(?i)(VCLibs|CRT)') { return 1 }
-    # Tier 2: Managed / UI frameworks
-    if ($PackageName -match '(?i)(NET\.Native\.Runtime)') { return 2 }
-    if ($PackageName -match '(?i)(NET\.Native\.Framework)') { return 3 }
-    if ($PackageName -match '(?i)(UI\.Xaml)') { return 4 }
-    if ($PackageName -match '(?i)(WindowsAppRuntime|WinAppRuntime)') { return 5 }
-    if ($PackageName -match '(?i)(PlayReady|DirectX|SecOps)') { return 6 }
-    # Tier 3: Main application package
-    return 10
-}
-
-# ------------------------------------------------------------------------------
-# 2. Package Location Discovery & Interactive Prompting
-# ------------------------------------------------------------------------------
-$validExtensions = @('.appx', '.msix', '.appxbundle', '.msixbundle')
-$selectedAppFolders = @()
-
-if ([string]::IsNullOrWhiteSpace($PackagePath)) {
-    # Check for StoreDownloads in script directory or current working directory
-    $sdRoot = $null
-    $searchLocations = @(
-        (Join-Path $PSScriptRoot 'StoreDownloads'),
-        (Join-Path $PWD.Path 'StoreDownloads')
-    ) | Select-Object -Unique
-
-    foreach ($loc in $searchLocations) {
-        if (Test-Path -LiteralPath $loc) {
-            $sdRoot = $loc
-            break
-        }
-    }
-
-    if ($sdRoot) {
-        # Find all leaf directories inside StoreDownloads that contain package files
-        $candidateDirs = @()
-        Get-ChildItem -LiteralPath $sdRoot -Directory -Recurse | ForEach-Object {
-            $pkgs = Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension.ToLowerInvariant() -in $validExtensions }
-            if ($pkgs.Count -gt 0) {
-                $mainBundle = $pkgs | Where-Object { $_.Extension -match 'bundle' -or $_.Name -notmatch '(?i)(VCLibs|UI\.Xaml|NET\.Native|WindowsAppRuntime)' } | Select-Object -First 1
-                $appTitle = if ($mainBundle) { (Get-AppxPackageIdentity -FileName $mainBundle.Name).PackageName } else { $_.Parent.Name }
-                $appVer = if ($mainBundle) { (Get-AppxPackageIdentity -FileName $mainBundle.Name).Version } else { $_.Name }
-
-                $candidateDirs += [pscustomobject]@{
-                    Path        = $_.FullName
-                    AppName     = $appTitle
-                    Version     = $appVer
-                    FileCount   = $pkgs.Count
-                    DisplayPath = $_.FullName.Replace($PWD.Path, '.').TrimStart('\')
-                }
-            }
-        }
-
-        if ($All -and $candidateDirs.Count -gt 0) {
-            Write-Host "`n[-All specified] Batch processing all $($candidateDirs.Count) discovered applications." -ForegroundColor Green
-            $selectedAppFolders = $candidateDirs.Path
-        } elseif ($candidateDirs.Count -eq 1) {
-            $c = $candidateDirs[0]
-            Write-Host "`nDiscovered downloaded app in .\StoreDownloads:" -ForegroundColor Green
-            Write-Host "  App     : $($c.AppName) (v$($c.Version))" -ForegroundColor Cyan
-            Write-Host "  Packages: $($c.FileCount) package(s)"
-            Write-Host "  Path    : $($c.DisplayPath)"
-
-            if (-not [Console]::IsInputRedirected) {
-                $choice = Read-Host "`nPress Enter to use this app, or type [C] to specify a custom folder [Enter]"
-                if ($choice.Trim() -match '^(c|custom)$') {
-                    $custom = Read-Host "Enter custom package folder path"
-                    if (-not [string]::IsNullOrWhiteSpace($custom)) { $selectedAppFolders = @($custom.Trim()) }
-                } else {
-                    $selectedAppFolders = @($c.Path)
-                }
-            } else {
-                $selectedAppFolders = @($c.Path)
-            }
-        } elseif ($candidateDirs.Count -gt 1) {
-            Write-Host "`nDiscovered downloaded app(s) in .\StoreDownloads:" -ForegroundColor Yellow
-            for ($i = 0; $i -lt $candidateDirs.Count; $i++) {
-                $c = $candidateDirs[$i]
-                Write-Host ("  [{0}] {1} (v{2}) - {3} package(s) [{4}]" -f ($i + 1), $c.AppName, $c.Version, $c.FileCount, $c.DisplayPath)
-            }
-            Write-Host "  [A] All apps (process all $($candidateDirs.Count) applications)" -ForegroundColor Green
-            Write-Host "  [C] Custom path (specify another download folder)"
-
-            if (-not [Console]::IsInputRedirected) {
-                $pick = Read-Host "`nSelect an app (1-$($candidateDirs.Count), comma-separated e.g. '1,2', or 'A' for all) [A]"
-                $trimmed = $pick.Trim()
-                if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed -match '^(a|all)$') {
-                    $selectedAppFolders = $candidateDirs.Path
-                } elseif ($trimmed -match '^(c|custom)$') {
-                    $custom = Read-Host "Enter custom package folder path"
-                    if (-not [string]::IsNullOrWhiteSpace($custom)) { $selectedAppFolders = @($custom.Trim()) }
-                } else {
-                    # Parse comma-separated or single numbers
-                    $parts = $trimmed -split '[,\s]+'
-                    foreach ($p in $parts) {
-                        $idx = 0
-                        if ([int]::TryParse($p, [ref]$idx) -and $idx -ge 1 -and $idx -le $candidateDirs.Count) {
-                            $selectedAppFolders += $candidateDirs[$idx - 1].Path
-                        }
-                    }
-                }
-            } else {
-                $selectedAppFolders = $candidateDirs.Path
-            }
-        }
-    }
-} else {
-    # PackagePath was explicitly passed
-    $resolvedExplicit = (Resolve-Path -LiteralPath $PackagePath).Path
-    # Check if this folder contains package files directly or has subfolders with packages
-    $directPkgs = Get-ChildItem -LiteralPath $resolvedExplicit -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension.ToLowerInvariant() -in $validExtensions }
-    if ($directPkgs.Count -gt 0) {
-        $selectedAppFolders = @($resolvedExplicit)
-    } else {
-        # Check subdirectories
-        Get-ChildItem -LiteralPath $resolvedExplicit -Directory -Recurse | ForEach-Object {
-            $pkgs = Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension.ToLowerInvariant() -in $validExtensions }
-            if ($pkgs.Count -gt 0) {
-                $selectedAppFolders += $_.FullName
-            }
-        }
-    }
-}
-
-if (-not $selectedAppFolders -or $selectedAppFolders.Count -eq 0) {
-    if (-not [Console]::IsInputRedirected) {
-        Write-Host "No packages found in .\StoreDownloads." -ForegroundColor Yellow
-        $enteredPath = Read-Host "Enter path to downloaded app package folder"
-        if (-not [string]::IsNullOrWhiteSpace($enteredPath)) {
-            $selectedAppFolders = @($enteredPath.Trim())
-        }
-    }
-}
-
-if (-not $selectedAppFolders -or $selectedAppFolders.Count -eq 0) {
-    $selectedAppFolders = @($PWD.Path)
-}
-
-# ------------------------------------------------------------------------------
-# 3. Prompt for ContentShare with Auto-Default
-# ------------------------------------------------------------------------------
-$serverName = if (-not [string]::IsNullOrWhiteSpace($SiteServer) -and $SiteServer -ne 'localhost') {
-    $SiteServer
-} else {
-    $env:COMPUTERNAME
-}
-
-$localNames = @('.', 'localhost', $env:COMPUTERNAME)
-if ($env:COMPUTERNAME) { $localNames += "$($env:COMPUTERNAME).$env:USERDNSDOMAIN" }
-$isLocal = $localNames -contains $serverName
-
-# Smart discovery of target UNC content share:
-# Checks for existing 'Software' share or standard MECM shares (Packages$, Sources$, etc.)
-$discoveredDefaultShare = $null
-try {
-    $availableShares = if ($isLocal) {
-        @(Get-SmbShare -ErrorAction SilentlyContinue)
-    } else {
-        @(Get-SmbShare -CimSession $serverName -ErrorAction SilentlyContinue)
-    }
-
-    # 1. Existing Software share
-    $soft = $availableShares | Where-Object { $_.Name -ieq 'Software' } | Select-Object -First 1
-    if ($soft) {
-        $discoveredDefaultShare = "\\$serverName\$($soft.Name)\Microsoft\Windows Store Apps"
-    }
-
-    # 2. Existing MECM / SCCM package shares
-    if (-not $discoveredDefaultShare) {
-        $candidateShareNames = @('Packages$', 'Packages', 'Sources$', 'Sources', 'Applications$', 'Applications', 'Apps$', 'Apps')
-        foreach ($cName in $candidateShareNames) {
-            $matchedShare = $availableShares | Where-Object { $_.Name -ieq $cName } | Select-Object -First 1
-            if ($matchedShare) {
-                $baseUnc = "\\$serverName\$($matchedShare.Name)"
-                if (Test-Path -LiteralPath "$baseUnc\Sources\Applications") {
-                    $discoveredDefaultShare = "$baseUnc\Sources\Applications\Microsoft\Windows Store Apps"
-                    break
-                } elseif (Test-Path -LiteralPath "$baseUnc\Applications") {
-                    $discoveredDefaultShare = "$baseUnc\Applications\Microsoft\Windows Store Apps"
-                    break
-                } elseif (Test-Path -LiteralPath $baseUnc) {
-                    $discoveredDefaultShare = "$baseUnc\Microsoft\Windows Store Apps"
-                    break
-                }
-            }
-        }
-    }
-} catch { }
-
-if (-not $discoveredDefaultShare) {
-    $discoveredDefaultShare = "\\$serverName\Software\Microsoft\Windows Store Apps"
-}
-
-$defaultShare = $discoveredDefaultShare
-
-if ([string]::IsNullOrWhiteSpace($ContentShare)) {
-    if (-not [Console]::IsInputRedirected) {
-        Write-Host "`nMECM UNC Content Share:" -ForegroundColor Yellow
-        Write-Host "  Default: $defaultShare" -ForegroundColor Cyan
-        $enteredShare = Read-Host "`nPress Enter to accept default, or enter alternate UNC path [Enter]"
-        if (-not [string]::IsNullOrWhiteSpace($enteredShare)) {
-            $ContentShare = $enteredShare.Trim()
-        } else {
-            $ContentShare = $defaultShare
-        }
-    } else {
-        $ContentShare = $defaultShare
-    }
-}
-
-Write-Host "Target UNC Content Share: $ContentShare" -ForegroundColor Cyan
-
+. "$PSScriptRoot/StorePackage.ps1"
 # ------------------------------------------------------------------------------
 # 4. Helper: Ensure MECM Console Folder & Move Object (PowerShell + WMI MoveMembers)
 # ------------------------------------------------------------------------------
@@ -515,7 +179,7 @@ function Set-MECMConsoleFolder {
                     } catch {
                         try {
                             $server = if ($SiteServer -and $SiteServer -ne 'localhost') { $SiteServer } else { $env:COMPUTERNAME }
-                            $wmiItemClass = [WMIClass]"\\$server\$ns:SMS_ObjectContainerItem"
+                            $wmiItemClass = [WMIClass]"\\$server\${ns}:SMS_ObjectContainerItem"
                             $inParams = $wmiItemClass.psbase.GetMethodParameters("MoveMembers")
                             $inParams.ContainerNodeID = [uint32]0
                             $inParams.InstanceKeys = [string[]]@([string]$key)
@@ -763,7 +427,7 @@ function Get-FrameworkMinVersionDeploymentTypeSpec {
 # $PackageName at or above $Version is provisioned for all users (what the
 # install command produces). Per-user or SYSTEM-staged copies do not count.
 `$min = [version]'$Version'
-`$hit = @(Get-AppxProvisionedPackage -Online | Where-Object { `$_.PackageName -like '$($PackageName)_*_$($Architecture)_*' -and [version]`$_.Version -ge `$min })
+`$hit = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { `$_.PackageName -like '$($PackageName)_*_$($Architecture)_*' -and [version]`$_.Version -ge `$min })
 if (`$hit) { Write-Output 'Installed' }
 "@
 
@@ -771,9 +435,9 @@ if (`$hit) { Write-Output 'Installed' }
         DeploymentTypeName = "$AppName - Script (version or newer)"
         ContentLocation    = $ContentFolder
         InstallCommand     = if ($LicenseFileName) {
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"Add-AppxProvisionedPackage -Online -PackagePath '.\$PackageFileName' -LicensePath '.\$LicenseFileName' | Out-Null`""
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"Add-AppxProvisionedPackage -Online -ErrorAction Stop -PackagePath '.\$PackageFileName' -LicensePath '.\$LicenseFileName' | Out-Null`""
         } else {
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"Add-AppxProvisionedPackage -Online -PackagePath '.\$PackageFileName' -SkipLicense | Out-Null`""
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"Add-AppxProvisionedPackage -Online -ErrorAction Stop -PackagePath '.\$PackageFileName' -SkipLicense | Out-Null`""
         }
         DetectionScript    = $detection
     }
@@ -786,7 +450,7 @@ function Set-FrameworkMinVersionDeploymentType {
         [Parameter(Mandatory = $true)]$Spec
     )
 
-    $existing = Get-CMDeploymentType -ApplicationName $ApplicationName -DeploymentTypeName $Spec.DeploymentTypeName -ErrorAction SilentlyContinue
+    $existing = Get-CMDeploymentType -ApplicationName $ApplicationName -DeploymentTypeName $Spec.DeploymentTypeName -ErrorAction Stop
     if ($existing) {
         if ($PSCmdlet.ShouldProcess($ApplicationName, "Update '$($Spec.DeploymentTypeName)' (content, install command, minimum-version detection)")) {
             Set-CMScriptDeploymentType -ApplicationName $ApplicationName -DeploymentTypeName $Spec.DeploymentTypeName `
@@ -808,8 +472,11 @@ function Set-FrameworkMinVersionDeploymentType {
     # Script-only: remove any native AppX deployment type (see the note above).
     # Done after the script deployment type exists, so the application is never
     # left without one.
-    $nativeDTs = @(Get-CMDeploymentType -ApplicationName $ApplicationName -ErrorAction SilentlyContinue |
+    $nativeDTs = @(Get-CMDeploymentType -ApplicationName $ApplicationName -ErrorAction Stop |
                    Where-Object { $_.Technology -eq 'Windows8App' })
+    if ($nativeDTs.Count -and (!$ConvertDeploymentType -or $nativeDTs.Count -ne 1)) {
+        throw "Unexpected native deployment type on $ApplicationName"
+    }
     foreach ($dt in $nativeDTs) {
         $nativeName = [string]$dt.LocalizedDisplayName
         if ($PSCmdlet.ShouldProcess($ApplicationName, "Remove native AppX deployment type '$nativeName' (its exact-version detection would override the minimum-version detection)")) {
@@ -980,177 +647,6 @@ function Get-AppxPackageIcon {
         return $null
     }
 }
-
-# ------------------------------------------------------------------------------
-# 7. Validate and optionally repair the SMB share permissions
-# ------------------------------------------------------------------------------
-function Confirm-ContentSharePermissions {
-    [CmdletBinding(SupportsShouldProcess = $true)]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path
-    )
-
-    if ($Path -notmatch '^\\\\(?<Server>[^\\]+)\\(?<Share>[^\\]+)(?:\\|$)') {
-        Write-Warning "Cannot validate SMB share permissions because '$Path' is not a UNC path."
-        return $true
-    }
-
-    if (-not (Get-Command Get-SmbShareAccess -ErrorAction SilentlyContinue) -or
-        -not (Get-Command Grant-SmbShareAccess -ErrorAction SilentlyContinue)) {
-        Write-Warning 'SMB share permission cmdlets are unavailable; skipping the share ACL preflight.'
-        return $true
-    }
-
-    $serverName = $Matches.Server
-    $shareName = $Matches.Share
-    $localNames = @('.', 'localhost', $env:COMPUTERNAME)
-    if ($env:COMPUTERNAME) { $localNames += "$($env:COMPUTERNAME).$env:USERDNSDOMAIN" }
-    $isLocalShare = $localNames -contains $serverName
-    $cimSession = $null
-
-    try {
-        $shareParams = @{ Name = $shareName; ErrorAction = 'Stop' }
-        if (-not $isLocalShare) {
-            $cimSession = New-CimSession -ComputerName $serverName -ErrorAction Stop
-            $shareParams.CimSession = $cimSession
-        }
-
-        # Check if SMB share exists
-        $existingShare = $null
-        try {
-            $existingShare = Get-SmbShare @shareParams
-        } catch {
-            $existingShare = $null
-        }
-
-        if (-not $existingShare) {
-            $isAdmin = $false
-            try {
-                $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-            } catch { }
-
-            $localPath = if ($isLocalShare) {
-                "$env:SystemDrive\$shareName"
-            } else {
-                "C:\$shareName"
-            }
-
-            if ($WhatIfPreference) {
-                $null = $PSCmdlet.ShouldProcess("\\$serverName\$shareName", "Create missing SMB share at '$localPath' with required permissions")
-                return $true
-            }
-
-            if ($isAdmin -and (Get-Command New-SmbShare -ErrorAction SilentlyContinue)) {
-                if ($PSCmdlet.ShouldProcess("\\$serverName\$shareName", "Create missing SMB share at '$localPath'")) {
-                    Write-Host "SMB share '\\$serverName\$shareName' does not exist. Creating it automatically..." -ForegroundColor Cyan
-                    if ($isLocalShare -and -not (Test-Path -LiteralPath $localPath)) {
-                        $null = New-Item -ItemType Directory -Path $localPath -Force
-                    }
-                    $newParams = @{
-                        Name        = $shareName
-                        Path        = $localPath
-                        FullAccess  = 'BUILTIN\Administrators'
-                        ReadAccess  = 'Everyone'
-                        ErrorAction = 'Stop'
-                    }
-                    if ($cimSession) { $newParams.CimSession = $cimSession }
-                    $null = New-SmbShare @newParams
-                    Write-Host "SMB share successfully created: \\$serverName\$shareName -> $localPath" -ForegroundColor Green
-                    return $true
-                }
-            } else {
-                if (Test-Path -LiteralPath $Path) {
-                    Write-Warning "SMB share '\\$serverName\$shareName' could not be enumerated via SMB cmdlets, but path '$Path' is accessible via filesystem."
-                    return $true
-                }
-                Write-Warning "SMB share '\\$serverName\$shareName' does not exist. Automated share creation requires elevated Administrator privileges."
-                return $false
-            }
-        }
-
-        $currentAccess = @(Get-SmbShareAccess @shareParams)
-        $requiredAccess = @(
-            [pscustomobject]@{ AccountName = 'Everyone'; MinimumRight = 'Read' },
-            [pscustomobject]@{ AccountName = 'BUILTIN\Administrators'; MinimumRight = 'Change' }
-        )
-        $missingAccess = @()
-
-        # Check if Everyone already has Full or Change access (which covers BUILTIN\Administrators)
-        $everyoneEntry = $currentAccess | Where-Object { $_.AccountName -ieq 'Everyone' -and $_.AccessControlType -eq 'Allow' } | Select-Object -First 1
-        $everyoneHasChangeOrFull = $everyoneEntry -and ("$($everyoneEntry.AccessRight)" -match '^(Change|Full)$')
-
-        foreach ($required in $requiredAccess) {
-            if ($required.AccountName -ieq 'BUILTIN\Administrators' -and $everyoneHasChangeOrFull) {
-                continue
-            }
-
-            $matchingEntries = @($currentAccess | Where-Object { $_.AccountName -ieq $required.AccountName })
-            $denyEntry = $matchingEntries | Where-Object { $_.AccessControlType -eq 'Deny' } | Select-Object -First 1
-            if ($denyEntry) {
-                Write-Warning "Share '\\$serverName\$shareName' has an explicit Deny entry for '$($required.AccountName)'. Remove or review that Deny entry manually; this script will not override it."
-                return $false
-            }
-
-            $allowedRights = if ($required.MinimumRight -eq 'Read') { @('Read', 'Change', 'Full') } else { @('Change', 'Full') }
-            $hasRequiredAccess = $matchingEntries | Where-Object {
-                $_.AccessControlType -eq 'Allow' -and ($allowedRights -contains $_.AccessRight.ToString() -or "$($_.AccessRight)" -in $allowedRights)
-            } | Select-Object -First 1
-            if (-not $hasRequiredAccess) { $missingAccess += $required }
-        }
-
-        if (-not $missingAccess.Count) {
-            Write-Host "SMB share permissions verified: \\$serverName\$shareName" -ForegroundColor Green
-            return $true
-        }
-
-        $missingText = ($missingAccess | ForEach-Object { "  - $($_.AccountName): $($_.MinimumRight)" }) -join "`n"
-        if ($WhatIfPreference) {
-            foreach ($entry in $missingAccess) {
-                $null = $PSCmdlet.ShouldProcess("\\$serverName\$shareName", "Grant $($entry.AccountName) $($entry.MinimumRight) share access")
-            }
-            return $true
-        }
-
-        Write-Host "Automatically repairing required SMB share permissions on '\\$serverName\$shareName':" -ForegroundColor Yellow
-        Write-Host $missingText -ForegroundColor Yellow
-
-        $repairedAll = $true
-        foreach ($entry in $missingAccess) {
-            if ($PSCmdlet.ShouldProcess("\\$serverName\$shareName", "Grant $($entry.AccountName) $($entry.MinimumRight) share access")) {
-                try {
-                    $grantParams = @{
-                        Name        = $shareName
-                        AccountName = $entry.AccountName
-                        AccessRight = $entry.MinimumRight
-                        Force       = $true
-                        ErrorAction = 'Stop'
-                    }
-                    if ($cimSession) { $grantParams.CimSession = $cimSession }
-                    Grant-SmbShareAccess @grantParams | Out-Null
-                    Write-Host "  Successfully granted $($entry.AccountName) $($entry.MinimumRight) share access." -ForegroundColor Green
-                } catch {
-                    Write-Warning "Failed to grant $($entry.AccountName) access: $($_.Exception.Message)"
-                    $repairedAll = $false
-                }
-            }
-        }
-
-        if ($repairedAll) {
-            Write-Host "SMB share permissions repaired: \\$serverName\$shareName" -ForegroundColor Green
-            return $true
-        } else {
-            return $false
-        }
-    } catch {
-        Write-Warning "Could not validate or repair SMB share permissions for '\\$serverName\$shareName': $($_.Exception.Message)"
-        return $false
-    } finally {
-        if ($cimSession) { Remove-CimSession -CimSession $cimSession -ErrorAction SilentlyContinue }
-    }
-}
-
-# ------------------------------------------------------------------------------
 # 8. Connect to MECM / Configuration Manager
 # ------------------------------------------------------------------------------
 $mecmConnected = $false
@@ -1214,550 +710,262 @@ function Connect-MECM {
     return $true
 }
 
-if ($PSCmdlet.ShouldProcess("MECM Site", "Connect and create applications")) {
+
+function Get-ManagedObject {
+    param([string]$Name,[switch]$Group)
+    if ($Name -match '[*?\[\]]') { throw "Wildcards are not allowed in $Name" }
+    if ($Group) { $found = @(Get-CMApplicationGroup -Name $Name -ErrorAction Stop) }
+    else { $found = @(Get-CMApplication -Name $Name -ErrorAction Stop) }
+    if (!$found.Count) { return }
+    $item = $found[0]
+    if ($found.Count -ne 1 -or $item.LocalizedDisplayName -ne $Name -or !$item.ModelName -or !$item.CI_ID) {
+        throw "Ambiguous or incomplete MECM identity for $Name"
+    }
+    $description = [string]$item.LocalizedDescription
+    if (!$description) { $description = [string]$item.Description }
+    if ($description -notmatch '^\[WindowsStoreOfflineToolkit:v[\d.]+\]\s+') {
+        throw "Refusing to change unmarked MECM object $Name"
+    }
+    return $item
+}
+
+function Assert-GroupOrder {
+    param($Group,[string[]]$Models)
+    $xml = [xml]$Group.SDMPackageXML
+    $members = @($xml.SelectNodes("//*[local-name()='GroupItems']/*[local-name()='GroupItem']") |
+        Sort-Object { [int]$_.Order })
+    if ($members.Count -ne $Models.Count) { throw 'Group member count differs from the plan.' }
+    for ($i=0; $i -lt $Models.Count; $i++) {
+        $ref = $members[$i].ObjectId
+        if ([int]$members[$i].Order -ne ($i+1) -or "$($ref.AuthoringScopeId)/$($ref.LogicalName)" -ne $Models[$i]) {
+            throw "Unexpected application group member at position $($i+1). Review group membership in MECM."
+        }
+    }
+}
+
+function Copy-VerifiedContent {
+    param([string]$Folder,$Package,$License,[string]$LicenseHash)
+    # Version folders are immutable. Never merge with a previous partial copy.
+    $expected = @{$Package.Name = $Package.Hash}
+    if ($License) { $expected[$License.Name] = $LicenseHash }
+    $newFolder = ![IO.Directory]::Exists($Folder)
+    $path = $Folder
+    if ($newFolder) {
+        $path = "$Folder.pending-$([guid]::NewGuid().ToString('N'))"
+        $null = [IO.Directory]::CreateDirectory($path)
+    }
     try {
-        $mecmConnected = Connect-MECM -SiteCode $SiteCode -SiteServer $SiteServer
-    } catch {
-        Write-Error "MECM Connection Failed: $($_.Exception.Message)"
-        Write-Warning "To preview package staging and group sequencing without MECM, rerun with -WhatIf."
-        return
+        if ($newFolder) {
+            [IO.File]::Copy($Package.File.FullName,[IO.Path]::Combine($path,$Package.Name))
+            if ($License) { [IO.File]::Copy($License.FullName,[IO.Path]::Combine($path,$License.Name)) }
+        }
+        if ([IO.Directory]::GetFileSystemEntries($path).Count -ne $expected.Count) {
+            throw "Unexpected staged content in $path. Review the existing release."
+        }
+        foreach ($name in $expected.Keys) {
+            $file = [IO.Path]::Combine($path,$name)
+            if ((Get-StoreHash $file) -ne $expected[$name]) { throw "Staged SHA-256 mismatch for $name" }
+        }
+        if ($newFolder) { [IO.Directory]::Move($path,$Folder) }
+    } finally {
+        if ($newFolder -and [IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path,$true) }
     }
 }
 
-# ------------------------------------------------------------------------------
-# 7. Process Each Selected Application Package Folder
-# ------------------------------------------------------------------------------
-$summaryResults = @()
-# Script scope, NOT per-app-folder: a version mismatch found while processing the
-# first application must still be reported after the last one. Reset these inside
-# the loop and only the final folder's findings would reach the summary.
-$updatedAppNames = @()
-$staleAppNames = @()
-$appFolderIndex = 1
-
-foreach ($appFolder in $selectedAppFolders) {
-    $resolvedPkgPath = (Resolve-Path -LiteralPath $appFolder).Path
-    Write-Host "`n==========================================================" -ForegroundColor Magenta
-    Write-Host " [$appFolderIndex/$($selectedAppFolders.Count)] Processing: $resolvedPkgPath" -ForegroundColor Magenta
-    Write-Host "==========================================================" -ForegroundColor Magenta
-
-    $foundFiles = Get-ChildItem -LiteralPath $resolvedPkgPath -File -Recurse | Where-Object {
-        $_.Extension.ToLowerInvariant() -in $validExtensions
+function Assert-AppChange {
+    param($Application,$Package,[string]$Name,[bool]$ScriptType)
+    if (!$Application) { return }
+    if (!$Application.SoftwareVersion) { throw "Missing MECM version for $Name" }
+    $published = [version]$Application.SoftwareVersion
+    $requested = [version]$Package.Identity.Version
+    if (!$published -or $published -gt $requested) { throw "Refusing downgrade or unknown version for $Name" }
+    if ($published -lt $requested -and !$UpdateExisting) { throw "Upgrade of $Name requires -UpdateExisting." }
+    $types = @(Get-CMDeploymentType -ApplicationName $Name -ErrorAction Stop)
+    if ($types.Count -ne 1) { throw "Review the deployment types for $Name manually." }
+    $native = $types[0].Technology -eq 'Windows8App'
+    if (!$native -and $types[0].LocalizedDisplayName -ne "$Name - Script (version or newer)") {
+        throw "Unexpected deployment type for $Name"
     }
-
-    if (-not $foundFiles -or $foundFiles.Count -eq 0) {
-        Write-Warning "No package files found in '$resolvedPkgPath'. Skipping."
-        $appFolderIndex++
-        continue
+    if ($native -and $ScriptType -and !$ConvertDeploymentType) {
+        throw "Changing $Name from native to script requires -ConvertDeploymentType."
     }
-
-    # Offline Store license for the main app, if one was downloaded with it.
-    $licenseFile = Get-ChildItem -LiteralPath $resolvedPkgPath -File -Recurse -Filter '*_License.xml' -ErrorAction SilentlyContinue | Select-Object -First 1
-
-    # Parse & Sequence Discovered Packages
-    $parsedPackages = @()
-    foreach ($file in $foundFiles) {
-        $ident = Get-AppxPackageIdentity -FileName $file.Name
-        
-        # Filter architecture
-        if ($Arch -ne 'all') {
-            if ($ident.Architecture -ne $Arch -and $ident.Architecture -ne 'neutral') {
-                Write-Host "  Skipping non-matching architecture ($($ident.Architecture)): $($file.Name)" -ForegroundColor DarkGray
-                continue
-            }
-        }
-
-        $tier = Get-PackageTier -PackageName $ident.PackageName
-        $isFramework = ($tier -lt 10)
-
-        $parsedPackages += [pscustomobject]@{
-            File        = $file
-            Name        = $file.Name
-            Identity    = $ident
-            Tier        = $tier
-            IsFramework = $isFramework
-        }
+    if (!$native -and !$ScriptType) { throw "Refusing to replace the existing script deployment type for $Name." }
+    if (!$native -and !$Package.IsFramework -and ([string]$Application.SDMPackageXML -notlike "*$($licenseFile.Name)*")) {
+        throw "Existing license for $Name does not match the incoming product. Review manually."
     }
-
-    if ($parsedPackages.Count -eq 0) {
-        Write-Warning "No packages matched architecture '$Arch' in '$resolvedPkgPath'. Skipping."
-        $appFolderIndex++
-        continue
-    }
-
-    # Sort by Tier ascending, then Name
-    $orderedPackages = $parsedPackages | Sort-Object Tier, { $_.Identity.PackageName }
-
-    $mainApps = $orderedPackages | Where-Object { -not $_.IsFramework }
-    $frameworks = $orderedPackages | Where-Object { $_.IsFramework }
-
-    $primaryApp = if ($mainApps.Count -gt 0) { $mainApps[0] } else { $orderedPackages[-1] }
-    $mainAppName = $primaryApp.Identity.PackageName
-    $mainAppVersion = $primaryApp.Identity.Version
-
-    $currentAppGroupName = if ($selectedAppFolders.Count -eq 1 -and -not [string]::IsNullOrWhiteSpace($AppGroupName)) {
-        $AppGroupName
-    } else {
-        "$mainAppName $mainAppVersion - Application Group"
-    }
-
-    Write-Host "`nDiscovered Packages (Ordered for Deployment):" -ForegroundColor Green
-    $step = 1
-    foreach ($pkg in $orderedPackages) {
-        $typeLabel = if ($pkg.IsFramework) { "Framework (Tier $($pkg.Tier))" } else { "Main Application" }
-        Write-Host ("  [{0}] {1} (v{2}, {3}) - {4}" -f $step, $pkg.Identity.PackageName, $pkg.Identity.Version, $pkg.Identity.Architecture, $typeLabel)
-        $step++
-    }
-    Write-Host "Target Application Group: $currentAppGroupName" -ForegroundColor Cyan
-    if ($licenseFile) {
-        Write-Host "Store license: $($licenseFile.Name) (main app installs with -LicensePath)" -ForegroundColor Green
-    } else {
-        Write-Host "Store license: none. Apps that check for a Store license will install but fail to launch" -ForegroundColor Yellow
-        Write-Host "               offline (0x803FB017). See Download-StoreApp.ps1 -WithLicense." -ForegroundColor Yellow
-    }
-
-    # Track the primary (non-framework) app's icon for the Application Group
-    $primaryAppIconPath = $null
-
-    # Content Share Staging
-    $stagedPackages = @()
-    $contentRoot = $ContentShare.TrimEnd('\')
-    if (-not (Confirm-ContentSharePermissions -Path $contentRoot -WhatIf:$WhatIfPreference)) {
-        throw "Required SMB share permissions are missing on '$contentRoot'. Staging was stopped before any content was written."
-    }
-    Write-Host "`nStaging content to UNC source: $contentRoot" -ForegroundColor Cyan
-
-    foreach ($pkg in $orderedPackages) {
-        $verFolder = "v.$($pkg.Identity.Version)"
-
-        $destSubFolder = if ($pkg.IsFramework) {
-            Join-Path (Join-Path (Join-Path $contentRoot '_Frameworks') $pkg.Identity.PackageName) "$verFolder.$($pkg.Identity.Architecture)"
-        } else {
-            Join-Path (Join-Path $contentRoot $pkg.Identity.PackageName) $verFolder
-        }
-
-        $destFilePath = Join-Path $destSubFolder $pkg.File.Name
-
-        if ($PSCmdlet.ShouldProcess($destFilePath, "Copy package to UNC content share")) {
-            if (-not [System.IO.Directory]::Exists($destSubFolder)) {
-                $null = [System.IO.Directory]::CreateDirectory($destSubFolder)
-            }
-            $needCopy = $true
-            if ([System.IO.File]::Exists($destFilePath)) {
-                $destFileInfo = New-Object System.IO.FileInfo($destFilePath)
-                if ($destFileInfo.Length -eq $pkg.File.Length) {
-                    $needCopy = $false
-                }
-            }
-            if ($needCopy) {
-                [System.IO.File]::Copy($pkg.File.FullName, $destFilePath, $true)
-                Write-Host "  Copied: $($pkg.File.Name) -> $destSubFolder" -ForegroundColor Gray
-            } else {
-                Write-Host "  Already staged: $($pkg.File.Name)" -ForegroundColor DarkGray
-            }
-        }
-
-        if ($licenseFile -and -not $pkg.IsFramework -and $pkg.Identity.PackageName -eq $mainAppName) {
-            $destLicensePath = Join-Path $destSubFolder $licenseFile.Name
-            if ($PSCmdlet.ShouldProcess($destLicensePath, "Copy Store license to UNC content share")) {
-                [System.IO.File]::Copy($licenseFile.FullName, $destLicensePath, $true)
-                Write-Host "  Copied: $($licenseFile.Name) -> $destSubFolder" -ForegroundColor Gray
-            }
-        }
-
-        $stagedPackages += [pscustomobject]@{
-            PackageInfo     = $pkg
-            ContentLocation = $destSubFolder
-            PackageFilePath = $destFilePath
-            AppDisplayName  = if ($pkg.IsFramework) { "$($pkg.Identity.PackageName) ($($pkg.Identity.Architecture))" } else { $pkg.Identity.PackageName }
-        }
-    }
-
-    # Create Applications & Deployment Types
-    $createdAppNames = @()
-    # Applications whose deployment type content changed in this run. Content that
-    # is already on a DP is not resent by Start-CMContentDistribution; these need
-    # Update-CMDistributionPoint instead.
-    $changedContentAppNames = @()
-    # Main apps that ended this run on the licensed script deployment type.
-    $licensedAppNames = @()
-
-    foreach ($staged in $stagedPackages) {
-        $pkg = $staged.PackageInfo
-        $appName = $staged.AppDisplayName
-        $pkgFileLocation = $staged.PackageFilePath
-
-        $appFolderHierarchy = if ($pkg.IsFramework) {
-            @($ConsoleRootFolder, '_Frameworks', $pkg.Identity.PackageName, "v.$($pkg.Identity.Version).$($pkg.Identity.Architecture)")
-        } else {
-            @($ConsoleRootFolder, $pkg.Identity.PackageName, "v.$($pkg.Identity.Version)")
-        }
-
-        $frameworkDtSpec = $null
-        $isLicensedApp = [bool]($licenseFile -and -not $pkg.IsFramework -and $pkg.Identity.PackageName -eq $mainAppName)
-        if (($pkg.IsFramework -and -not $FrameworkExactVersionOnly) -or $isLicensedApp) {
-            $frameworkDtSpec = Get-FrameworkMinVersionDeploymentTypeSpec -AppName $appName `
-                -PackageName $pkg.Identity.PackageName -Version $pkg.Identity.Version `
-                -Architecture $pkg.Identity.Architecture -PackageFileName $pkg.File.Name `
-                -ContentFolder $staged.ContentLocation `
-                -LicenseFileName $(if ($isLicensedApp) { $licenseFile.Name } else { '' })
-        }
-        $scriptDtLabel = if ($isLicensedApp) { 'Store license' } else { 'framework' }
-        # True once this run has created or re-pointed the framework's script
-        # deployment type. A reused, unchanged application keeps what it has.
-        $frameworkDtDone = $false
-
-        if ($mecmConnected) {
-            Write-Host "`nProcessing Application: $appName" -ForegroundColor Cyan
-            $targetApp = Get-CMApplication -Name $appName -Fast -ErrorAction SilentlyContinue
-
-            if ($targetApp) {
-                $existingDT = Get-CMDeploymentType -ApplicationName $appName -ErrorAction SilentlyContinue
-                if ($existingDT) {
-                    # Applications are named by package identity with NO version, so a
-                    # newer build matches the application created from the OLD one.
-                    # Staging the new content to the share does not tell MECM about it:
-                    # the deployment type still points at the previous package. Saying
-                    # "Reusing" in green there reports a success that did not happen -
-                    # the operator has no way to know a manual console step is now
-                    # required, and the fresh content on disk makes it look done.
-                    $publishedVersion = [string]$targetApp.SoftwareVersion
-                    $stagedVersion    = [string]$pkg.Identity.Version
-
-                    if ($publishedVersion -and $stagedVersion -and $publishedVersion -ne $stagedVersion) {
-                        if ($UpdateExisting) {
-                            Write-Host "  Version change detected for '$appName': $publishedVersion -> $stagedVersion" -ForegroundColor Yellow
-                            try {
-                                if ($frameworkDtSpec) {
-                                    # Framework: re-point (or add) the script deployment type and
-                                    # drop any native AppX one, which would keep detecting $publishedVersion.
-                                    Set-FrameworkMinVersionDeploymentType -ApplicationName $appName -Spec $frameworkDtSpec
-                                    $frameworkDtDone = $true
-                                } else {
-                                    $nativeDT = @($existingDT | Where-Object { $_.Technology -eq 'Windows8App' -or $_.LocalizedDisplayName -like '* - Native AppX' }) | Select-Object -First 1
-                                    $dtName = if ($nativeDT) { [string]$nativeDT.LocalizedDisplayName } else { [string](@($existingDT)[0].LocalizedDisplayName) }
-                                    $originalDtName = $dtName
-                                    # An earlier toolkit run may already have left the unresolved name behind.
-                                    if ([string]::IsNullOrWhiteSpace($dtName) -or $dtName -like 'ms-resource:*') { $dtName = "$appName - Native AppX" }
-
-                                    $dtModel = if ($nativeDT) { [string]$nativeDT.ModelName } else { [string](@($existingDT)[0].ModelName) }
-
-                                    Set-CMWindowsAppxDeploymentType -ApplicationName $appName `
-                                                                   -DeploymentTypeName $originalDtName `
-                                                                   -ContentLocation $pkgFileLocation `
-                                                                   -Force `
-                                                                   -ErrorAction Stop
-
-                                    # Changing the content location makes MECM re-read the new package and
-                                    # replace the deployment type's name with the package's display name,
-                                    # which for Store bundles is often an unresolved resource string such as
-                                    # 'ms-resource:AppStoreName'. Put the original name back.
-                                    $afterDT = @(Get-CMDeploymentType -ApplicationName $appName -ErrorAction SilentlyContinue |
-                                                 Where-Object { [string]$_.ModelName -eq $dtModel }) | Select-Object -First 1
-                                    if ($afterDT -and [string]$afterDT.LocalizedDisplayName -ne $dtName) {
-                                        Set-CMWindowsAppxDeploymentType -ApplicationName $appName `
-                                                                       -DeploymentTypeName ([string]$afterDT.LocalizedDisplayName) `
-                                                                       -NewDeploymentTypeName $dtName `
-                                                                       -ErrorAction Stop
-                                        Write-Host "  [UPDATED] Deployment type name restored to '$dtName' (was '$($afterDT.LocalizedDisplayName)')" -ForegroundColor Green
-                                    }
-                                }
-                                Set-CMApplication -Name $appName -SoftwareVersion $stagedVersion -ErrorAction Stop
-
-                                Write-Host "  [UPDATED] Deployment type content -> $pkgFileLocation" -ForegroundColor Green
-                                Write-Host "  [UPDATED] SoftwareVersion -> $stagedVersion" -ForegroundColor Green
-                                Write-Host "  NOTE: redistribute content for this application so DPs serve the new package." -ForegroundColor Yellow
-                                $updatedAppNames += $appName
-                            } catch {
-                                Write-Host "  [ERROR] Could not update '$appName': $($_.Exception.Message)" -ForegroundColor Red
-                                Write-Host "          The application still points at $publishedVersion. Update it in the console." -ForegroundColor Red
-                                $staleAppNames += [pscustomobject]@{ Name = $appName; Published = $publishedVersion; Staged = $stagedVersion }
-                            }
-                        } else {
-                            Write-Host "  [WARN] '$appName' is published as $publishedVersion but $stagedVersion was just staged." -ForegroundColor Yellow
-                            Write-Host "         MECM was NOT updated. The deployment type still points at $publishedVersion," -ForegroundColor Yellow
-                            Write-Host "         so devices continue to receive the OLD package." -ForegroundColor Yellow
-                            Write-Host "         Re-run with -UpdateExisting, or in the console either update the deployment" -ForegroundColor Yellow
-                            Write-Host "         type's content location and Update Content, or create a new application" -ForegroundColor Yellow
-                            Write-Host "         version and use Supersedence." -ForegroundColor Yellow
-                            $staleAppNames += [pscustomobject]@{ Name = $appName; Published = $publishedVersion; Staged = $stagedVersion }
-                        }
-                    } else {
-                        Write-Host "  Application '$appName' already exists at $stagedVersion. Reusing." -ForegroundColor Green
-                        if ($frameworkDtSpec) {
-                            $hasScriptDT = [bool](@($existingDT) | Where-Object { $_.LocalizedDisplayName -eq $frameworkDtSpec.DeploymentTypeName })
-                            $hasNativeDT = [bool](@($existingDT) | Where-Object { $_.Technology -eq 'Windows8App' })
-                            $alreadyLicensed = $false
-                            if ($isLicensedApp -and $hasScriptDT -and -not $hasNativeDT) {
-                                $sdm = [string](Get-CMApplication -Name $appName).SDMPackageXML
-                                $alreadyLicensed = $sdm.Contains([Security.SecurityElement]::Escape($frameworkDtSpec.InstallCommand)) -or $sdm.Contains($frameworkDtSpec.InstallCommand)
-                            }
-                            if ($isLicensedApp -and $alreadyLicensed) {
-                                Write-Host "  Store license deployment type already in place. Unchanged." -ForegroundColor DarkGray
-                                $licensedAppNames += $appName
-                            } elseif ($isLicensedApp) {
-                                # A license file is an explicit request: (re)apply the licensed
-                                # script deployment type and drop the native AppX one.
-                                Write-Host "  Applying the Store license deployment type ('$($frameworkDtSpec.DeploymentTypeName)')..." -ForegroundColor Yellow
-                                Set-FrameworkMinVersionDeploymentType -ApplicationName $appName -Spec $frameworkDtSpec
-                                $frameworkDtDone = $true
-                                Write-Host "  NOTE: redistribute content for this application so DPs serve the license file." -ForegroundColor Yellow
-                            } elseif (-not $hasScriptDT) {
-                                Write-Host "  NOTE: this existing framework app has only exact-version detection and was left unchanged." -ForegroundColor Yellow
-                                Write-Host "        Devices with a newer version provisioned will fail it with 0x800700B7." -ForegroundColor Yellow
-                                Write-Host "        Replace its deployment type with '$($frameworkDtSpec.DeploymentTypeName)' (see the guide)." -ForegroundColor Yellow
-                            } elseif ($hasNativeDT) {
-                                Write-Host "  NOTE: this framework app still has a native AppX deployment type next to the script one." -ForegroundColor Yellow
-                                Write-Host "        MECM accepts either, so a per-user copy of the exact version counts as installed." -ForegroundColor Yellow
-                                Write-Host "        Remove the native AppX deployment type to make minimum-version detection effective." -ForegroundColor Yellow
-                            }
-                        }
-                    }
-                } else {
-                    Write-Host "  Application '$appName' exists but is missing deployment type. Adding Deployment Type..." -ForegroundColor Yellow
-                    if ($frameworkDtSpec) {
-                        Set-FrameworkMinVersionDeploymentType -ApplicationName $appName -Spec $frameworkDtSpec
-                        $frameworkDtDone = $true
-                    } else {
-                        try {
-                            $null = Add-CMAppxDeploymentType -ApplicationName $appName `
-                                                             -ContentLocation $pkgFileLocation `
-                                                             -DeploymentTypeName "$appName - Native AppX" `
-                                                             -LogonRequirementType WhetherOrNotUserLoggedOn `
-                                                             -ErrorAction Stop
-                        } catch {
-                            $null = Add-CMAppxDeploymentType -ApplicationName $appName `
-                                                             -ContentLocation $pkgFileLocation `
-                                                             -DeploymentTypeName "$appName - Native AppX" `
-                                                             -ErrorAction Stop
-                        }
-                    }
-                    Write-Host "  Deployment type created successfully." -ForegroundColor Green
-                }
-            } else {
-                Write-Host "  Creating new Application: $appName" -ForegroundColor Yellow
-                $targetApp = New-CMApplication -Name $appName `
-                                               -Publisher "Microsoft" `
-                                               -SoftwareVersion $pkg.Identity.Version `
-                                               -Description "[WindowsStoreOfflineToolkit:v2.2] Offline Windows Store Package ($($pkg.Identity.Architecture))"
-
-                if ($frameworkDtSpec) {
-                    Write-Host "  Creating 'version or newer' script Deployment Type ($scriptDtLabel)..." -ForegroundColor Yellow
-                    Set-FrameworkMinVersionDeploymentType -ApplicationName $appName -Spec $frameworkDtSpec
-                    $frameworkDtDone = $true
-                } else {
-                    Write-Host "  Creating native Windows app package Deployment Type..." -ForegroundColor Yellow
-
-                    try {
-                        $null = Add-CMAppxDeploymentType -ApplicationName $appName `
-                                                         -ContentLocation $pkgFileLocation `
-                                                         -DeploymentTypeName "$appName - Native AppX" `
-                                                         -LogonRequirementType WhetherOrNotUserLoggedOn `
-                                                         -ErrorAction Stop
-                    } catch {
-                        $null = Add-CMAppxDeploymentType -ApplicationName $appName `
-                                                         -ContentLocation $pkgFileLocation `
-                                                         -DeploymentTypeName "$appName - Native AppX" `
-                                                         -ErrorAction Stop
-                    }
-                }
-            }
-
-            # Enable "Provision this application for all users on the device" (SDK).
-            # Applies to native AppX deployment types; a framework's script
-            # deployment type already installs as System and provisions for all users.
-            if (-not $frameworkDtDone) {
-                $null = Set-CMAppxProvisionForAllUsers -ApplicationName $appName
-            }
-
-            # Set Application icon from the package's embedded logo
-            $pkgIconPath = Get-AppxPackageIcon -PackagePath $pkg.File.FullName
-            if ($pkgIconPath) {
-                try {
-                    Set-CMApplication -Name $appName -IconLocationFile $pkgIconPath -ErrorAction SilentlyContinue
-                    Write-Host "  Icon set on Application '$appName' from: $([System.IO.Path]::GetFileName($pkgIconPath))" -ForegroundColor DarkGray
-                } catch {
-                    Write-Verbose "  Could not set icon on Application '$appName': $($_.Exception.Message)"
-                }
-                # Capture the primary (non-framework) app's icon for the Application Group
-                if (-not $pkg.IsFramework -and -not $primaryAppIconPath) {
-                    $primaryAppIconPath = $pkgIconPath
-                }
-            }
-
-            # Organize into Application console folder
-            $freshApp = Get-CMApplication -Name $appName -Fast -ErrorAction SilentlyContinue
-            if ($freshApp) {
-                Write-Host "  Organizing into Console Folder: Application\$($appFolderHierarchy -join '\')" -ForegroundColor Cyan
-                Set-MECMConsoleFolder -RootType 'Application' -FolderHierarchy $appFolderHierarchy -InputObject $freshApp -SiteCode $SiteCode -SiteServer $SiteServer
-            }
-        } else {
-            Write-Host "[WhatIf] Would create Application: '$appName' (Content: '$pkgFileLocation') with Provision for All Users." -ForegroundColor Yellow
-            Write-Host "[WhatIf] Would organize into Console Folder: 'Application\$($appFolderHierarchy -join '\')'" -ForegroundColor DarkGray
-            if ($frameworkDtSpec) {
-                $whatIfKind = if ($isLicensedApp) { 'Store license' } else { 'Framework' }
-                Write-Host "[WhatIf] ${whatIfKind}: its only deployment type would be '$($frameworkDtSpec.DeploymentTypeName)' (no native AppX):" -ForegroundColor Yellow
-                Write-Host "           Content : $($frameworkDtSpec.ContentLocation)" -ForegroundColor DarkGray
-                Write-Host "           Install : $($frameworkDtSpec.InstallCommand)" -ForegroundColor DarkGray
-                Write-Host "           Detect  :" -ForegroundColor DarkGray
-                $frameworkDtSpec.DetectionScript -split "`n" | ForEach-Object { Write-Host "             $_" -ForegroundColor DarkGray }
-            }
-        }
-
-        if ($frameworkDtDone -or ($updatedAppNames -contains $appName)) { $changedContentAppNames += $appName }
-        if ($isLicensedApp -and $frameworkDtDone) { $licensedAppNames += $appName }
-        $createdAppNames += $appName
-    }
-
-    # Create / Update Application Group
-    $groupFolderHierarchy = @($ConsoleRootFolder, $mainAppName, "v.$mainAppVersion")
-
-    if ($mecmConnected) {
-        Write-Host "`nConfiguring Application Group: $currentAppGroupName" -ForegroundColor Cyan
-        $existingGroup = Get-CMApplicationGroup -Name $currentAppGroupName -ErrorAction SilentlyContinue
-        $targetGroup = $null
-
-        if (-not $existingGroup) {
-            Write-Host "  Creating Application Group '$currentAppGroupName' with ordered applications:" -ForegroundColor Yellow
-            foreach ($appName in $createdAppNames) {
-                Write-Host "    -> $appName"
-            }
-            $targetGroup = New-CMApplicationGroup -Name $currentAppGroupName `
-                                                  -AddApplication $createdAppNames `
-                                                  -Description "[WindowsStoreOfflineToolkit:v2.2] Offline deployment group for $mainAppName and required dependencies" `
-                                                  -SoftwareVersion $mainAppVersion
-        } else {
-            $targetGroup = $existingGroup
-            Write-Host "  Application Group '$currentAppGroupName' already exists. Updating/verifying members:" -ForegroundColor Green
-            foreach ($appName in $createdAppNames) {
-                Write-Host "    -> $appName"
-            }
-            try {
-                $null = Set-CMApplicationGroup -Name $currentAppGroupName -AddApplication $createdAppNames -ErrorAction Stop
-            } catch {
-                try {
-                    $null = Set-CMApplicationGroup -InputObject $targetGroup -AddApplication $createdAppNames -ErrorAction Stop
-                } catch {
-                    Write-Host "  Members already verified." -ForegroundColor DarkGray
-                }
-            }
-        }
-
-        # Set Application Group icon using the primary app's icon
-        if ($primaryAppIconPath) {
-            try {
-                Set-CMApplicationGroup -Name $currentAppGroupName -IconLocationFile $primaryAppIconPath -ErrorAction SilentlyContinue
-                Write-Host "  Icon set on Application Group '$currentAppGroupName' from: $([System.IO.Path]::GetFileName($primaryAppIconPath))" -ForegroundColor DarkGray
-            } catch {
-                Write-Verbose "  Could not set icon on Application Group '$currentAppGroupName': $($_.Exception.Message)"
-            }
-        }
-
-        # Organize Application Group into console folder
-        $freshGroup = Get-CMApplicationGroup -Name $currentAppGroupName -ErrorAction SilentlyContinue
-        if ($freshGroup) {
-            Write-Host "  Organizing Application Group into Console Folder: Application Groups\$($groupFolderHierarchy -join '\')" -ForegroundColor Cyan
-            Set-MECMConsoleFolder -RootType 'ApplicationGroup' -FolderHierarchy $groupFolderHierarchy -InputObject $freshGroup -SiteCode $SiteCode -SiteServer $SiteServer
-        }
-        Write-Host "Application Group '$currentAppGroupName' configured successfully." -ForegroundColor Green
-
-        # Optional Content Distribution
-        if ($DistributeContent) {
-            Write-Host "`nDistributing Content..." -ForegroundColor Cyan
-            $distParam = @{}
-            if ($DPGroupName) {
-                $distParam['DistributionPointGroupName'] = $DPGroupName
-            } else {
-                $distParam['DistributionPointName'] = $SiteServer
-            }
-
-            foreach ($appName in $createdAppNames) {
-                Write-Host "  Distributing Application: $appName"
-                try {
-                    Start-CMContentDistribution -ApplicationName $appName @distParam -ErrorAction Stop
-                } catch {
-                    if ($_.Exception.Message -notmatch 'already been distributed|No content destination') {
-                        Write-Host "    [ERROR] Distribution failed for '$appName': $($_.Exception.Message)" -ForegroundColor Red
-                    } elseif ($changedContentAppNames -contains $appName) {
-                        try {
-                            foreach ($dt in @(Get-CMDeploymentType -ApplicationName $appName -ErrorAction Stop)) {
-                                Update-CMDistributionPoint -ApplicationName $appName -DeploymentTypeName $dt.LocalizedDisplayName -ErrorAction Stop
-                            }
-                            Write-Host "    Already distributed; content changed, so the DPs were told to update it." -ForegroundColor DarkGray
-                        } catch {
-                            Write-Host "    [ERROR] Could not update content for '$appName': $($_.Exception.Message). Use Update Content in the console." -ForegroundColor Red
-                        }
-                    } else {
-                        Write-Host "    Already distributed; content unchanged." -ForegroundColor DarkGray
-                    }
-                }
-            }
-            Write-Host "  Distributing Application Group: $currentAppGroupName"
-            try {
-                Start-CMContentDistribution -ApplicationGroupName $currentAppGroupName @distParam -ErrorAction Stop
-            } catch {
-                if ($_.Exception.Message -match 'already been distributed|No content destination') {
-                    Write-Host "    Application Group already distributed." -ForegroundColor DarkGray
-                } else {
-                    Write-Host "    [ERROR] Distribution failed for the Application Group: $($_.Exception.Message)" -ForegroundColor Red
-                }
-            }
-            Write-Host "Content distribution triggered." -ForegroundColor Green
-        }
-    } else {
-        Write-Host "`n[WhatIf] Would create Application Group '$currentAppGroupName' with ordered members:" -ForegroundColor Yellow
-        $idx = 1
-        foreach ($appName in $createdAppNames) {
-            Write-Host "  [$idx] $appName"
-            $idx++
-        }
-        Write-Host "[WhatIf] Would create in Software Library > Application Groups." -ForegroundColor DarkGray
-    }
-
-    $summaryResults += [pscustomobject]@{
-        Application      = $mainAppName
-        Version          = $mainAppVersion
-        ApplicationGroup = $currentAppGroupName
-        PackageCount     = $createdAppNames.Count
-        StoreLicense     = if (-not $licenseFile) { 'No' } elseif (-not $mecmConnected) { 'Yes (WhatIf)' } elseif ($licensedAppNames.Count) { 'Yes' } else { 'NOT APPLIED' }
-        Status           = "Success"
-    }
-
-    $appFolderIndex++
 }
 
-# ------------------------------------------------------------------------------
-# 8. Execution Summary
-# ------------------------------------------------------------------------------
-Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host "                 EXECUTION SUMMARY                        " -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
-$summaryResults | Format-Table -AutoSize
-
-if ($updatedAppNames.Count -gt 0) {
-    Write-Host "Applications updated to a new version ($($updatedAppNames.Count)):" -ForegroundColor Cyan
-    foreach ($n in ($updatedAppNames | Select-Object -Unique)) { Write-Host "  $n" -ForegroundColor Green }
-    Write-Host "  Redistribute content for these so distribution points serve the new package." -ForegroundColor Yellow
-    Write-Host ""
-}
-
-# Repeated here deliberately. A mismatch reported only at the point it was found
-# scrolls away on a multi-application run, and the operator walks off believing
-# the new build shipped.
-if ($staleAppNames.Count -gt 0) {
-    Write-Host "==========================================================" -ForegroundColor Yellow
-    Write-Host " ACTION REQUIRED - NEWER PACKAGES STAGED BUT NOT PUBLISHED" -ForegroundColor Yellow
-    Write-Host "==========================================================" -ForegroundColor Yellow
-    Write-Host " Content is on the share, but MECM still points at the older package," -ForegroundColor Yellow
-    Write-Host " so devices continue to receive the OLD version:" -ForegroundColor Yellow
-    Write-Host ""
-    foreach ($s in $staleAppNames) {
-        Write-Host ("  {0,-42} published {1}  ->  staged {2}" -f $s.Name, $s.Published, $s.Staged) -ForegroundColor White
-    }
-    Write-Host ""
-    Write-Host " Re-run with -UpdateExisting, or fix each in the console." -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "Completed with actions outstanding - see above." -ForegroundColor Yellow
+# Validate the complete input while still on the filesystem drive.
+if ($PackagePath) {
+    $selected = @((Get-Item -LiteralPath $PackagePath -ErrorAction Stop))
 } else {
-    Write-Host "All applications processed and provisioned successfully." -ForegroundColor Green
+    $root = Join-Path $PWD 'StoreDownloads'
+    $selected = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -match '^[a-z0-9]{12,14}-(x64|x86|arm64)$' |
+        ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory | Where-Object Name -match '^\d+\.\d+\.\d+\.\d+$' })
+    if (!$All -and $selected.Count -gt 1) {
+        if ([Console]::IsInputRedirected) { throw 'Specify one -PackagePath or use -All.' }
+        for ($i=0; $i -lt $selected.Count; $i++) { Write-Host "[$($i+1)] $($selected[$i].FullName)" }
+        $pick = [int](Read-Host 'Select one release')
+        if ($pick -lt 1 -or $pick -gt $selected.Count) { throw 'Invalid release number.' }
+        $selected = @($selected[$pick-1])
+    }
 }
+if (!$selected.Count) { throw 'No release selected. Supply a nonempty version folder.' }
+if (!$WhatIfPreference -and !$ManifestHash) { throw 'Supply the trusted -ManifestHash recorded on the connected PC.' }
+if (!$WhatIfPreference -and (!$ContentShare -or $ContentShare -notmatch '^\\\\[^\\]+\\[^\\]+\\[^\\]+')) {
+    throw 'Supply an existing dedicated UNC subfolder using -ContentShare.'
+}
+if ($ContentShare -and !$WhatIfPreference -and ![IO.Directory]::Exists($ContentShare)) {
+    throw 'Content share unavailable. Have the administrator provision and authorize the folder first.'
+}
+$releases = foreach ($folder in $selected) {
+    $hash = Get-StoreHash (Join-Path $folder.FullName 'manifest-sha256.csv')
+    if ($ManifestHash -and $ManifestHash -notcontains $hash) { throw "Untrusted manifest in $($folder.FullName)" }
+    Test-StoreRelease $folder.FullName $Arch $hash
+}
+if (!$WhatIfPreference -and !$PSCmdlet.ShouldProcess($ContentShare,'Stage verified packages and publish to MECM')) { return }
+Push-Location
+try {
+    if (!$WhatIfPreference) {
+        $null = Connect-MECM -SiteCode $SiteCode -SiteServer $SiteServer
+        $SiteCode = (Get-Location).Drive.Name
+    }
+    foreach ($release in $releases) {
+        $main = $release.Packages[-1].Identity
+        $licenseFile = $release.License
+        $groupName = "$($main.PackageName) $($main.Version) - Application Group"
+        if ($AppGroupName -and $selected.Count -eq 1) { $groupName=$AppGroupName }
+        Write-Host "Target Application Group: $groupName"
+        if ($licenseFile) { Write-Host "Store license: $($licenseFile.Name)" }
+        else { Write-Warning 'No offline license requested. Confirm deployment rights before proceeding.' }
+        $plans = foreach ($pkg in $release.Packages) {
+            $id = $pkg.Identity
+            $name = $id.PackageName
+            $folders = @($name,"v.$($id.Version)")
+            if ($pkg.IsFramework) {
+                $name = "$name ($($id.Architecture))"
+                $folders = @('_Frameworks',$id.PackageName,"v.$($id.Version).$($id.Architecture)")
+            }
+            $license = if (!$pkg.IsFramework) { $licenseFile }
+            $useScript = [bool]($license -or ($pkg.IsFramework -and !$FrameworkExactVersionOnly))
+            $location = [IO.Path]::Combine([string]$ContentShare,($folders -join [IO.Path]::DirectorySeparatorChar))
+            if ($license -and [IO.Directory]::Exists("$location.licensed")) { $location += '.licensed' }
+            $spec = if ($useScript) {
+                Get-FrameworkMinVersionDeploymentTypeSpec -AppName $name -PackageName $id.PackageName -Version $id.Version -Architecture $id.Architecture -PackageFileName $pkg.Name -ContentFolder $location -LicenseFileName $license.Name
+            }
+            Write-Host "  $name $($id.Version) -> $location"
+            $existing = $null
+            if (!$WhatIfPreference) {
+                $existing = Get-ManagedObject $name
+                Assert-AppChange $existing $pkg $name $useScript
+                if ($existing -and $license -and $ConvertDeploymentType -and
+                    (Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop).Technology -eq 'Windows8App' -and
+                    [IO.Directory]::Exists($location) -and $location -notlike '*.licensed') {
+                    $location += '.licensed'
+                    $spec.ContentLocation = $location
+                }
+            } elseif ($spec) {
+                Write-Host $spec.InstallCommand
+                Write-Host $spec.DetectionScript
+            }
+            [pscustomobject]@{Name=$name; Package=$pkg; App=$existing; Spec=$spec; Location=$location
+                Folders=$folders; License=$license; Path=[IO.Path]::Combine($location,$pkg.Name)}
+        }
+        if ($WhatIfPreference) { Write-Host 'Preview only. No MECM, content or permission changes.'; continue }
+        $group = Get-ManagedObject $groupName -Group
+        if ($group) {
+            if (@($plans | Where-Object { !$_.App }).Count) { throw 'Existing group has missing applications.' }
+            Assert-GroupOrder $group @($plans | ForEach-Object { $_.App.ModelName })
+        }
+        foreach ($p in $plans) {
+            Copy-VerifiedContent $p.Location $p.Package $p.License $release.Receipt.LicenseHash
+        }
+        $models = @()
+        $changed = @()
+        $groupIcon = $null
+        foreach ($p in $plans) {
+            $name = $p.Name
+            $id = $p.Package.Identity
+            $old = Get-ManagedObject $name
+            if ($old.ModelName -ne $p.App.ModelName -or $old.CI_ID -ne $p.App.CI_ID) { throw "MECM identity changed for $name" }
+            $new = !$old
+            if ($new) {
+                $kind = if ($p.Package.IsFramework) { '[Framework]' } else { '[Application]' }
+                $null = New-CMApplication -Name $name -Publisher $id.Publisher -SoftwareVersion $id.Version -Description "[WindowsStoreOfflineToolkit:v3] $kind Offline Windows Store Package ($($id.Architecture))" -ErrorAction Stop
+                $old = Get-ManagedObject $name
+                if (!$old) { throw "Could not verify creation of $name." }
+            } else {
+                Assert-AppChange $old $p.Package $name ([bool]$p.Spec)
+            }
+            $upgrade = [version]$old.SoftwareVersion -lt [version]$id.Version
+            $nativeName = "$name - Native AppX"
+            if ($p.Spec) {
+                $hasNative = !$new -and (Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop).Technology -eq 'Windows8App'
+                if ($new -or $upgrade -or $hasNative) {
+                    Set-FrameworkMinVersionDeploymentType -ApplicationName $name -Spec $p.Spec
+                    $changed += $name
+                }
+            } else {
+                if ($new) {
+                    $null = Add-CMAppxDeploymentType -ApplicationName $name -ContentLocation $p.Path -DeploymentTypeName $nativeName -ErrorAction Stop
+                } elseif ($upgrade) {
+                    $dt = Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop
+                    $null = Set-CMWindowsAppxDeploymentType -ApplicationName $name -DeploymentTypeName $dt.LocalizedDisplayName -ContentLocation $p.Path -Force -ErrorAction Stop
+                    $after = Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop
+                    if ($after.LocalizedDisplayName -ne $nativeName) {
+                        $null = Set-CMWindowsAppxDeploymentType -ApplicationName $name -DeploymentTypeName $after.LocalizedDisplayName -NewDeploymentTypeName $nativeName -ErrorAction Stop
+                    }
+                    $changed += $name
+                }
+                if (!(Set-CMAppxProvisionForAllUsers -ApplicationName $name)) { throw "Could not establish device provisioning for $name." }
+            }
+            if ($upgrade) { Set-CMApplication -Name $name -SoftwareVersion $id.Version -ErrorAction Stop }
+            $current = Get-ManagedObject $name
+            if (!$current -or $current.ModelName -ne $old.ModelName -or [version]$current.SoftwareVersion -ne [version]$id.Version) {
+                throw "Could not verify version or identity for $name"
+            }
+            $types = @(Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop)
+            if ($types.Count -ne 1 -or ($p.Spec -and $types[0].LocalizedDisplayName -ne $p.Spec.DeploymentTypeName) -or
+                (!$p.Spec -and $types[0].Technology -ne 'Windows8App')) { throw "Unexpected deployment type for $name." }
+            $sources = @(([xml]$current.SDMPackageXML).SelectNodes("//*[local-name()='Location']") |
+                ForEach-Object { $_.InnerText.TrimEnd('\') })
+            if ($sources -notcontains $p.Location) { throw "MECM source location does not match the verified folder for $name." }
+            if ($p.License -and $current.SDMPackageXML -notlike "*-LicensePath*$($p.License.Name)*") {
+                throw "License command missing for $name."
+            }
+            $models += $current.ModelName
+            $icon = Get-AppxPackageIcon -PackagePath $p.Package.File.FullName
+            if ($icon) {
+                Set-CMApplication -Name $name -IconLocationFile $icon -ErrorAction Stop
+                if (!$p.Package.IsFramework) { $groupIcon = $icon }
+            }
+            Set-MECMConsoleFolder -RootType Application -FolderHierarchy (@($ConsoleRootFolder)+$p.Folders) -InputObject $current -SiteCode $SiteCode -SiteServer $SiteServer
+        }
+        $names = @($plans | ForEach-Object Name)
+        if (!$group) {
+            $null = New-CMApplicationGroup -Name $groupName -AddApplication $names -SoftwareVersion $main.Version -Description "[WindowsStoreOfflineToolkit:v3] Offline deployment group for $($main.PackageName) and required dependencies" -ErrorAction Stop
+        }
+        $saved = Get-ManagedObject $groupName -Group
+        if (!$saved -or ($group -and $group.ModelName -ne $saved.ModelName)) { throw 'Could not verify application group identity.' }
+        Assert-GroupOrder $saved $models
+        if ($groupIcon) { Set-CMApplicationGroup -Name $groupName -IconLocationFile $groupIcon -ErrorAction Stop }
+        Set-MECMConsoleFolder -RootType ApplicationGroup -FolderHierarchy @($ConsoleRootFolder,$main.PackageName,"v.$($main.Version)") -InputObject $saved -SiteCode $SiteCode -SiteServer $SiteServer
+        Write-Host "Verified application group membership and order for $groupName"
+        if ($DistributeContent) {
+            $target = if ($DPGroupName) { @{DistributionPointGroupName=$DPGroupName} } else { @{DistributionPointName=$SiteServer} }
+            foreach ($name in $names) {
+                try { Start-CMContentDistribution -ApplicationName $name @target -ErrorAction Stop }
+                catch {
+                    if ($_.Exception.Message -notmatch 'already been distributed') { throw }
+                    if ($changed -contains $name) {
+                        $dt = Get-CMDeploymentType -ApplicationName $name -ErrorAction Stop
+                        Update-CMDistributionPoint -ApplicationName $name -DeploymentTypeName $dt.LocalizedDisplayName -ErrorAction Stop
+                    }
+                }
+            }
+            try { Start-CMContentDistribution -ApplicationGroupName $groupName @target -ErrorAction Stop }
+            catch { if ($_.Exception.Message -notmatch 'already been distributed') { throw } }
+            Write-Host 'Distribution requested or already configured. Verify Content Status before deployment.'
+        } elseif ($changed.Count) { Write-Warning 'Content changed. Update distribution points before deployment.' }
+    }
+} finally { Pop-Location }

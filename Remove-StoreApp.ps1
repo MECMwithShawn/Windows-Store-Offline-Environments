@@ -67,7 +67,7 @@ function Get-TargetPackages {
     # Main and Bundle are listed separately; a plain Get-AppxPackage hides the bundle.
     $all = @()
     foreach ($type in 'Bundle', 'Main') {
-        $all += @(Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter $type -ErrorAction SilentlyContinue |
+        $all += @(Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter $type -ErrorAction Stop |
                   Where-Object { $_.Name -eq $Name } |
                   ForEach-Object { [pscustomobject]@{ Type = $type; Package = $_ } })
     }
@@ -75,7 +75,7 @@ function Get-TargetPackages {
 }
 
 function Get-TargetProvisioned {
-    @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $Name })
+    @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { $_.DisplayName -eq $Name })
 }
 
 function Get-Hresult {
@@ -99,42 +99,47 @@ if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{2,}$') {
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 Write-Output "Running as $who on $env:COMPUTERNAME (build $([Environment]::OSVersion.Version.Build)); target: $Name; ForceProtected=$ForceProtected"
 
-$found = @(Get-TargetPackages)
-$prov  = @(Get-TargetProvisioned)
+try {
+    $found = @(Get-TargetPackages)
+    $prov  = @(Get-TargetProvisioned)
 
-# Frameworks are NOT returned by the Main/Bundle filters above, so they must be
-# looked up on their own and BEFORE anything else: a framework can have a
-# provisioned copy while $found is empty.
-$fw = @(Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter Framework -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Name })
-if ($fw.Count -gt 0) {
-    Stop-Refused "$Name is a framework package. Frameworks are shared by other apps and are never removed by this script."
-}
+    # Frameworks are NOT returned by the Main/Bundle filters above, so they must be
+    # looked up on their own and BEFORE anything else: a framework can have a
+    # provisioned copy while $found is empty.
+    $fw = @(Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter Framework -ErrorAction Stop | Where-Object { $_.Name -eq $Name })
+    if ($fw.Count -gt 0) {
+        Stop-Refused "$Name is a framework package. Frameworks are shared by other apps and are never removed by this script."
+    }
 
-if ($found.Count -eq 0 -and $prov.Count -eq 0) {
-    Write-Output "SUCCESS: $Name is not present. Nothing to remove."
-    Exit-Script 0
-}
+    if ($found.Count -eq 0 -and $prov.Count -eq 0) {
+        Write-Output "SUCCESS: $Name is not present. Nothing to remove."
+        Exit-Script 0
+    }
 
-if ($found.Count -eq 0) {
-    # Provisioned entry with no registered or staged package: its type cannot be checked.
-    Stop-Refused "$Name has a provisioned entry but no installed package to inspect, so it cannot be confirmed as a normal app."
-}
+    if ($found.Count -eq 0) {
+        # Provisioned entry with no registered or staged package: its type cannot be checked.
+        Stop-Refused "$Name has a provisioned entry but no installed package to inspect, so it cannot be confirmed as a normal app."
+    }
 
-foreach ($f in $found) {
-    Write-Output ("Found [{0}] {1} NonRemovable={2} Signature={3}" -f $f.Type, $f.Package.PackageFullName, $f.Package.NonRemovable, $f.Package.SignatureKind)
-}
+    foreach ($f in $found) {
+        Write-Output ("Found [{0}] {1} NonRemovable={2} Signature={3}" -f $f.Type, $f.Package.PackageFullName, $f.Package.NonRemovable, $f.Package.SignatureKind)
+    }
 
-if (@($found | Where-Object { $_.Package.IsFramework }).Count -gt 0) {
-    Stop-Refused "$Name is a framework package. Frameworks are shared by other apps and are never removed by this script."
-}
-if (@($found | Where-Object { "$($_.Package.SignatureKind)" -eq 'System' }).Count -gt 0) {
-    Stop-Refused "$Name is signed as part of Windows (SignatureKind = System) and is never removed by this script."
-}
-$dependents = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -ne $Name -and @($_.Dependencies | ForEach-Object { $_.Name }) -contains $Name } |
-                ForEach-Object { $_.Name } | Select-Object -Unique)
-if ($dependents.Count -gt 0) {
-    Stop-Refused "$Name is required by: $($dependents -join ', ')."
+    if (@($found | Where-Object { $_.Package.IsFramework }).Count -gt 0) {
+        Stop-Refused "$Name is a framework package. Frameworks are shared by other apps and are never removed by this script."
+    }
+    if (@($found | Where-Object { "$($_.Package.SignatureKind)" -eq 'System' }).Count -gt 0) {
+        Stop-Refused "$Name is signed as part of Windows (SignatureKind = System) and is never removed by this script."
+    }
+    $dependents = @(Get-AppxPackage -AllUsers -ErrorAction Stop |
+                    Where-Object { $_.Name -ne $Name -and @($_.Dependencies | ForEach-Object { $_.Name }) -contains $Name } |
+                    ForEach-Object { $_.Name } | Select-Object -Unique)
+    if ($dependents.Count -gt 0) {
+        Stop-Refused "$Name is required by: $($dependents -join ', ')."
+    }
+} catch {
+    Write-Output "FAILED: Could not inspect package inventory. $($_.Exception.Message)"
+    Exit-Script 1
 }
 
 $isProtected = (@($found | Where-Object { $_.Package.NonRemovable }).Count -gt 0)
@@ -185,7 +190,7 @@ try {
         if ($current.Count -eq 0) { break }
         foreach ($f in $current) {
             $full = $f.Package.PackageFullName
-            if (-not (Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter $f.Type -ErrorAction SilentlyContinue | Where-Object { $_.PackageFullName -eq $full })) { continue }
+            if (-not (Get-AppxPackage -AllUsers -Name $Name -PackageTypeFilter $f.Type -ErrorAction Stop | Where-Object { $_.PackageFullName -eq $full })) { continue }
             try {
                 Remove-AppxPackage -Package $full -AllUsers
                 Write-Output "Removed for all users: [$($f.Type)] $full"
@@ -212,19 +217,20 @@ catch {
 finally {
     # Remove the markers so the app can be installed again.
     foreach ($key in $Markers) {
-        Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($sidKey in @(Get-ChildItem -LiteralPath $EolRoot -ErrorAction SilentlyContinue)) {
-        if (-not (Get-ChildItem -LiteralPath $sidKey.PSPath -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $sidKey.PSPath -Force -ErrorAction SilentlyContinue
-        }
+        try { Remove-Item -LiteralPath $key -Force -ErrorAction Stop }
+        catch { $Problems += "Marker cleanup failed for $key - $($_.Exception.Message)" }
     }
 }
 
 # --- Verify ----------------------------------------------------------------------
-$leftPkgs = @(Get-TargetPackages)
-$leftProv = @(Get-TargetProvisioned)
-$leftEol  = @($Markers | Where-Object { Test-Path -LiteralPath $_ })
+try {
+    $leftPkgs = @(Get-TargetPackages)
+    $leftProv = @(Get-TargetProvisioned)
+    $leftEol  = @($Markers | Where-Object { Test-Path -LiteralPath $_ -ErrorAction Stop })
+} catch {
+    Write-Output "FAILED: Could not verify package inventory. $($_.Exception.Message)"
+    Exit-Script 1
+}
 
 foreach ($f in $leftPkgs) {
     $users = ($f.Package.PackageUserInformation | ForEach-Object { "$($_.UserSecurityId.Sid)=$($_.InstallState)" }) -join ','
@@ -234,7 +240,7 @@ foreach ($p in $leftProv) { Write-Output "STILL PROVISIONED: $($p.PackageName)" 
 foreach ($e in $leftEol)  { Write-Output "MARKER NOT CLEANED: $e" }
 foreach ($x in $Problems) { Write-Output "PROBLEM: $x" }
 
-if ($leftPkgs.Count -gt 0 -or $leftProv.Count -gt 0) {
+if ($leftPkgs.Count -or $leftProv.Count -or $leftEol.Count -or $Problems.Count) {
     Write-Output "FAILED: $Name removal incomplete."
     Exit-Script 1
 }

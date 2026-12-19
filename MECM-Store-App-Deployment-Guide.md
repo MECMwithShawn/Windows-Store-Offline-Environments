@@ -1,5 +1,7 @@
 # Deploying Microsoft Store Apps in MECM (Offline / Disconnected)
 
+> **Historical v2 reference.** This document describes the earlier implementation. Use the [current WinGet instructions](README.md) for acquisition, transfer, publishing and cleanup. Reassess the current scripts before approval.
+
 A practical guide to turning the packages produced by `Download-StoreApp.ps1` into Microsoft Endpoint Configuration Manager (MECM/SCCM) applications, then bundling them into an **Application Group** that installs in the correct order - for fully disconnected, air-gapped deployment.
 
 The **primary method** configures each app and each dependency as native *Windows app package* applications, then uses an **Application Group** to set install order and deploy them as a unit. A **PowerShell provisioning** method is included as an [alternative](#alternative-powershell-provisioning) for edge cases.

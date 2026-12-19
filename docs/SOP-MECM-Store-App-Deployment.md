@@ -1,5 +1,7 @@
 # SOP: Offline Microsoft Store App Deployment with MECM
 
+> **Historical v2 reference.** This document describes the earlier implementation. Use the [current WinGet instructions](../README.md) for acquisition, transfer, publishing and cleanup. Reassess the current scripts before approval.
+
 | Field | Value |
 |---|---|
 | **Document** | SOP - Offline Microsoft Store App Deployment with MECM |

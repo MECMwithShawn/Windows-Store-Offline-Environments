@@ -4,6 +4,14 @@ All notable changes to the Windows Store Offline Environments toolkit.
 
 ---
 
+## WinGet workflow · breaking changes
+
+- The connected computer now uses WinGet for packages, dependencies and the requested offline license. No anonymous fallback or automatic acceptance of agreements.
+- Keep the shared helper and manifest script with the toolkit. The publisher requires the download receipt, separately trusted manifest hash and an existing dedicated source directory.
+- Read declared package dependencies, verify group order, block ambiguous applications and downgrades, and require explicit conversion of native deployment types.
+- Retain previous downloads on failure and check file hashes during staging. No share creation or permission changes.
+- Block bulk file removal and propagate inventory, verification and distribution errors.
+
 ## v2.4
 
 ### Offline Store licenses

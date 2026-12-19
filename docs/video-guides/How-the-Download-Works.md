@@ -1,6 +1,8 @@
-# How the Microsoft Store download works
+# How the Microsoft Store download worked in the video
 
-[Watch Part 1 at 2:12](https://www.youtube.com/watch?v=EG1Fp7MQ0Zw&t=132s) · [Open Download-StoreApp.ps1](../../Download-StoreApp.ps1) · [Return to the installation guide](Part-1-New-Install-Guide.md)
+> **Recorded v2 workflow.** This article explains the original FE3 client shown on screen. For a current deployment use the [WinGet workflow](../../README.md#get-the-app-on-a-connected-windows-11-pc). The current downloader no longer calls FE3 directly.
+
+[Watch Part 1 at 2:12](https://www.youtube.com/watch?v=EG1Fp7MQ0Zw&t=132s) · [Open Download-StoreApp.ps1](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1) · [Return to the installation guide](Part-1-New-Install-Guide.md)
 
 You type **Microsoft Journal** in PowerShell. How does the script turn those two words into **six packages and a license** that you can take offline?
 
@@ -48,7 +50,7 @@ The catalog gives PowerShell a second identifier. The script prints both.
 <details>
 <summary>See the actual search message and the catalog address</summary>
 
-An **endpoint** is the address a program contacts for a particular task. The [search function](../../Download-StoreApp.ps1#L341-L352) sends a POST to the following endpoint.
+An **endpoint** is the address a program contacts for a particular task. The [search function](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L341-L352) sends a POST to the following endpoint.
 
 ```text
 https://storeedgefd.dsx.mp.microsoft.com/v9.0/manifestSearch
@@ -65,9 +67,9 @@ The message body uses **JSON**, a text format that pairs field names with values
 }
 ```
 
-`KeyWord` holds the text you typed. `Substring` asks the service to find matches that contain that text. PowerShell reads each result's `PackageName` and `PackageIdentifier` and [presents a numbered list](../../Download-StoreApp.ps1#L647-L664).
+`KeyWord` holds the text you typed. `Substring` asks the service to find matches that contain that text. PowerShell reads each result's `PackageName` and `PackageIdentifier` and [presents a numbered list](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L647-L664).
 
-After you select Journal, [Resolve-CategoryId](../../Download-StoreApp.ps1#L192-L237) uses GET with this address.
+After you select Journal, [Resolve-CategoryId](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L192-L237) uses GET with this address.
 
 ```text
 https://displaycatalog.mp.microsoft.com/v7.0/products/9N318R854RHH?market=US&languages=en-US&fieldsTemplate=details
@@ -91,13 +93,13 @@ For the formal definitions, see [HTTP GET](https://www.rfc-editor.org/rfc/rfc911
 
 | What PowerShell asks | Operation in the code | What the answer is for |
 |---|---|---|
-| “Can I start a session?” | [GetCookie](../../Download-StoreApp.ps1#L239-L251) | FE3 returns an encrypted value called a **cookie**. PowerShell includes it in the next message so FE3 can recognize the session. |
-| “Which packages are available for Journal?” | [SyncUpdates](../../Download-StoreApp.ps1#L253-L304) | PowerShell sends the cookie, category ID and release channel (`Retail` by default). FE3 replies with file names, sizes and version details. This information about files is called **metadata**. |
-| “Where can I download this revision?” | [GetExtendedUpdateInfo2](../../Download-StoreApp.ps1#L306-L338) | PowerShell sends an update ID and revision number. FE3 returns file links. The script repeats this for each distinct update ID. |
+| “Can I start a session?” | [GetCookie](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L239-L251) | FE3 returns an encrypted value called a **cookie**. PowerShell includes it in the next message so FE3 can recognize the session. |
+| “Which packages are available for Journal?” | [SyncUpdates](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L253-L304) | PowerShell sends the cookie, category ID and release channel (`Retail` by default). FE3 replies with file names, sizes and version details. This information about files is called **metadata**. |
+| “Where can I download this revision?” | [GetExtendedUpdateInfo2](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L306-L338) | PowerShell sends an update ID and revision number. FE3 returns file links. The script repeats this for each distinct update ID. |
 
 ### What makes the request anonymous?
 
-The [SOAP header](../../Download-StoreApp.ps1#L102-L145) contains an empty ticket labeled `AAD`. It carries no user's sign-in token. FE3 issues the session cookie directly to PowerShell. This step needs no browser, sign-in or Store app. **That cookie cannot activate Journal.** The license comes from a separate request in step 4.
+The [SOAP header](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L102-L145) contains an empty ticket labeled `AAD`. It carries no user's sign-in token. FE3 issues the session cookie directly to PowerShell. This step needs no browser, sign-in or Store app. **That cookie cannot activate Journal.** The license comes from a separate request in step 4.
 
 <details>
 <summary>See how the XML message and reply fit together</summary>
@@ -124,7 +126,7 @@ The **envelope** holds the message. The **header** tells FE3 which operation to 
 </Envelope>
 ```
 
-PowerShell reads `GetCookieResult.EncryptedData` from the reply and includes that value in `SyncUpdates`. The [sync request](../../Download-StoreApp.ps1#L277-L304) describes a Windows desktop running build `10.0.22631.0` with US English settings. These values are fixed in the script. The script applies `-Arch` later, locally. Test compatibility on your target Windows build.
+PowerShell reads `GetCookieResult.EncryptedData` from the reply and includes that value in `SyncUpdates`. The [sync request](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L277-L304) describes a Windows desktop running build `10.0.22631.0` with US English settings. These values are fixed in the script. The script applies `-Arch` later, locally. Test compatibility on your target Windows build.
 
 See the [SOAP 1.2 specification](https://www.w3.org/TR/soap12-part1/) and Microsoft's [GetCookie definition](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wusp/36a5d99a-a3ca-439d-bcc5-7325ff6b91e2).
 
@@ -137,7 +139,7 @@ How does PowerShell save a Visual C++ library under the right name when the down
 <details>
 <summary>Work through the two matches for one Visual C++ library</summary>
 
-These sample IDs are shortened to illustrate the [matching code](../../Download-StoreApp.ps1#L397-L484).
+These sample IDs are shortened to illustrate the [matching code](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L397-L484).
 
 1. One part of the package list says record `42` describes update `U`, revision `7`. Another part says record `42` includes a VCLibs file with digest `D`. The matching **record number** connects the file to its update.
 2. PowerShell requests locations for update `U`, revision `7`. The reply contains several links. PowerShell selects the one marked `FileDigest = D`. The matching **digest** connects the filename to its link.
@@ -150,7 +152,7 @@ The script can now save the package under its Windows package name even if FE3 r
 
 ## 3. Content delivery · When do the files download?
 
-**`Found 6 package(s)` means PowerShell has selected six files.** Watch for `Downloading` or `Already present` next. Only at this point does [the download loop](../../Download-StoreApp.ps1#L535-L573) fetch each missing file from its delivery address. This is another GET. Earlier, GET retrieved a catalog entry. Here, GET retrieves the file itself.
+**`Found 6 package(s)` means PowerShell has selected six files.** Watch for `Downloading` or `Already present` next. Only at this point does [the download loop](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L535-L573) fetch each missing file from its delivery address. This is another GET. Earlier, GET retrieved a catalog entry. Here, GET retrieves the file itself.
 
 ### Why Journal produced six packages
 
@@ -163,7 +165,7 @@ The script can now save the package under its Windows package name even if FE3 r
 | 2 .NET Native packages | The runtime and framework used by the app |
 | 1 UI.Xaml package | Windows user interface controls |
 
-The [default filters](../../Download-StoreApp.ps1#L469-L520) keep `x64` and `neutral` packages, skip encrypted copies and keep the highest returned version for each package name, architecture and publisher ID. A neutral bundle can contain files for several processor types. Your release may return a different count.
+The [default filters](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L469-L520) keep `x64` and `neutral` packages, skip encrypted copies and keep the highest returned version for each package name, architecture and publisher ID. A neutral bundle can contain files for several processor types. Your release may return a different count.
 
 ## 4. WinGet and Entra ID · Why does a free app need a sign-in?
 
@@ -171,7 +173,7 @@ Journal was free to download in the lab. Windows still checked for a Store licen
 
 ### Where the seventh file comes from
 
-[Save-StoreLicense](../../Download-StoreApp.ps1#L575-L612) starts **WinGet**, the Windows package manager. It selects the Microsoft Store source (`msstore`) and requests Journal by product ID. **Microsoft Entra ID** authenticates your organization's work account. [Microsoft lists the required roles](https://learn.microsoft.com/en-us/windows/package-manager/winget/download) as License Administrator, User Administrator or Global Administrator.
+[Save-StoreLicense](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/56547c047229dc6ae459d9525486f8d0fa972bf2/Download-StoreApp.ps1#L575-L612) starts **WinGet**, the Windows package manager. It selects the Microsoft Store source (`msstore`) and requests Journal by product ID. **Microsoft Entra ID** authenticates your organization's work account. [Microsoft lists the required roles](https://learn.microsoft.com/en-us/windows/package-manager/winget/download) as License Administrator, User Administrator or Global Administrator.
 
 You may see a second download. WinGet uses a temporary folder. The script copies only **`9N318R854RHH_License.xml`** into Journal's version folder and removes the temporary files. Keep this license within your organization.
 

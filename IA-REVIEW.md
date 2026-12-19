@@ -1,5 +1,7 @@
 # Information Assurance Review Package: Windows Store Offline Environments
 
+> **Historical v2 reference.** This document describes the earlier implementation. Use the [current WinGet instructions](README.md) for acquisition, transfer, publishing and cleanup. Reassess the current scripts before approval.
+
 **Document purpose:** Provide Information Assurance (IA) reviewers, ISSOs,
 ISSMs, MECM administrators, and security engineers with a technical description
 of the files, execution paths, data flows, network interactions, privileges,

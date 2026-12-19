@@ -17,3 +17,8 @@ SyncUpdates-dump.xml
 .vs/
 .idea/
 .vscode/
+
+# Offline licenses and local acquisition metadata
+*_License.xml
+StoreRelease.json
+manifest-sha256.csv

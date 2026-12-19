@@ -4,7 +4,7 @@
     Console Folders, and staged content for testing and environment resets.
 
 .NOTES
-    Release v2.2 - no functional change in this release.
+    Bulk file deletion is disabled. Staged cleanup requires a verified release.
 
     v2.1 - The toolkit ownership marker now accepts dotted versions (v2, v2.1).
       The previous 'v\d+' pattern matched v2 but NOT v2.1, so the moment the
@@ -44,11 +44,12 @@
     application or Application Group references it. Use only after reviewing the warning.
 
 .PARAMETER RemoveStagedContent
-    Switch to also delete the staged package folders from the UNC Content Share.
+    Remove verified files of a single selected main application only. Requires
+    -PackagePath, -ManifestHash and -ContentShare. Cannot be combined with -All.
 
 .PARAMETER ContentShare
     UNC root share path where packages were staged.
-    Defaults to '\\<ServerName>\Software\Microsoft\Windows Store Apps'.
+    Specify the same dedicated UNC subfolder used when publishing.
 
 .PARAMETER SiteCode
     The 3-letter MECM Site Code (e.g. 'CHQ'). Auto-detected if omitted.
@@ -74,8 +75,8 @@
     .\Remove-MECMStoreApp.ps1 -AppName "Microsoft.WindowsNotepad" -Force
 
 .EXAMPLE
-    # Complete cleanup of all Store apps, groups, folders, and staged content:
-    .\Remove-MECMStoreApp.ps1 -All -RemoveStagedContent -Force
+    # Remove toolkit objects while retaining source files:
+    .\Remove-MECMStoreApp.ps1 -All -KeepFolders
 
 .EXAMPLE
     # Preview removal of all Store apps without deleting:
@@ -98,6 +99,9 @@ param(
     [switch]$RemoveStagedContent,
 
     [string]$ContentShare,
+    [string]$PackagePath,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestHash,
+    [ValidateSet('x64','x86','arm64')][string]$Arch='x64',
 
     [string]$SiteCode,
 
@@ -177,6 +181,21 @@ function Connect-MECM {
     return $SiteCode
 }
 
+# Resolve the exact release before entering the site drive.
+if ($RemoveStagedContent) {
+    $confirmedDeletion = $false
+    if ($All -or $FrameworkName -or $IncludeFrameworks -or $AppName.Count -ne 1 -or
+        !$PackagePath -or !$ManifestHash -or $ContentShare -notmatch '^\\\\[^\\]+\\[^\\]+\\[^\\]+') {
+        throw 'Bulk staged cleanup is disabled. Specify one exact -AppName, -PackagePath, -ManifestHash and -ContentShare.'
+    }
+    . "$PSScriptRoot/StorePackage.ps1"
+    $release = Test-StoreRelease (Resolve-Path -LiteralPath $PackagePath).Path $Arch $ManifestHash
+    $main = $release.Packages[-1]
+    if ($AppName[0] -ne $main.Identity.PackageName) { throw 'Staged cleanup requires the exact package identity.' }
+    $source = [IO.Path]::Combine($ContentShare,$main.Identity.PackageName,"v.$($main.Identity.Version)")
+    $expected = @{$main.Name = $main.Hash}
+    if ($release.License) { $expected[$release.License.Name] = $release.Receipt.LicenseHash }
+}
 # Connect
 $connectedSite = Connect-MECM -SiteCode $SiteCode -SiteServer $SiteServer
 $wmiNamespace = "root\sms\site_$connectedSite"
@@ -186,10 +205,10 @@ $wmiNamespace = "root\sms\site_$connectedSite"
 # ------------------------------------------------------------------------------
 Write-Host "`nScanning MECM for Store Applications and Application Groups..." -ForegroundColor Cyan
 
-$allGroups = @(Get-CMApplicationGroup -ErrorAction SilentlyContinue)
-$allApps = @(Get-CMApplication -ErrorAction SilentlyContinue)
+$allGroups = @(Get-CMApplicationGroup -ErrorAction Stop)
+$allApps = @(Get-CMApplication -ErrorAction Stop)
 
-$frameworkKeywords = @('VCLibs', 'UI.Xaml', 'NET.Native', 'WindowsAppRuntime', 'WinAppRuntime')
+$frameworkKeywords = @('VCLibs', 'UI.Xaml', 'NET.Native', 'WindowsAppRuntime', 'WinAppRuntime','CRT','PlayReady','DirectX','SecOps')
 # Accepts dotted versions (v2, v2.1, v10.3). The original '\d+' matched v2 but
 # NOT v2.1, so the moment the publisher stamped a minor version this remover
 # would stop recognising its own objects and silently refuse to clean anything -
@@ -232,8 +251,14 @@ function Test-CMObjectReferencesApplication {
     )
 
     $xmlProperty = $InputObject.PSObject.Properties['SDMPackageXML']
-    if (-not $xmlProperty -or [string]::IsNullOrWhiteSpace([string]$xmlProperty.Value)) { return $false }
+    if (-not $xmlProperty -or [string]::IsNullOrWhiteSpace([string]$xmlProperty.Value)) { throw 'Missing application or group reference data.' }
 
+    if (!$Application.ModelName) { throw 'Missing application identity.' }
+    # Group member IDs can be split between two XML attributes.
+    $doc = [xml]$xmlProperty.Value
+    foreach ($ref in $doc.SelectNodes("//*[@AuthoringScopeId and @LogicalName]")) {
+        if ("$($ref.AuthoringScopeId)/$($ref.LogicalName)" -eq $Application.ModelName) { return $true }
+    }
     foreach ($identifier in @($Application.ModelName, $Application.CI_UniqueID)) {
         if (-not [string]::IsNullOrWhiteSpace([string]$identifier) -and
             [string]$xmlProperty.Value -match [regex]::Escape([string]$identifier)) {
@@ -294,7 +319,7 @@ function Get-AssociatedFrameworks {
         }
         if ($isAssociated) { $associated += $framework }
     }
-    return @($associated | Select-Object -Unique)
+    return @($associated | Sort-Object ModelName -Unique)
 }
 
 $discoveredGroups = @($allGroups | Where-Object { Test-ToolkitOwnedApplicationGroup -ApplicationGroup $_ })
@@ -307,9 +332,12 @@ foreach ($a in $allApps) {
     if (-not (Test-ToolkitOwnedApplication -Application $a)) { continue }
 
     $name = $a.LocalizedDisplayName
-    $isFw = $false
-    foreach ($kw in $frameworkKeywords) {
-        if ($name -match "(?i)$kw") { $isFw = $true; break }
+    $description = Get-CMObjectDescription $a
+    $isFw = $description -match '\[Framework\]'
+    if (!$isFw -and $description -notmatch '\[Application\]') {
+        foreach ($kw in $frameworkKeywords) {
+            if ($name -match [regex]::Escape($kw)) { $isFw = $true; break }
+        }
     }
 
     if ($isFw) {
@@ -407,17 +435,17 @@ if (-not $All -and (-not $AppName -or $AppName.Count -eq 0) -and
     # Explicit app/framework patterns specified
     foreach ($pattern in $AppName) {
         $matchedApps = $discoveredStoreApps | Where-Object { $_.LocalizedDisplayName -like "*$pattern*" }
-        $selectedAppsToRemove += $matchedApps
+        $selectedAppsToRemove += @($matchedApps | Where-Object { $_ })
     }
     foreach ($pattern in $FrameworkName) {
         $matchedFrameworks = $discoveredFrameworks | Where-Object { $_.LocalizedDisplayName -like "*$pattern*" }
-        $selectedAppsToRemove += $matchedFrameworks
+        $selectedAppsToRemove += @($matchedFrameworks | Where-Object { $_ })
     }
 }
 
 # De-duplicate
-$selectedAppsToRemove = @($selectedAppsToRemove | Select-Object -Unique)
-$selectedGroupsToRemove = @($selectedGroupsToRemove | Select-Object -Unique)
+$selectedAppsToRemove = @($selectedAppsToRemove | Sort-Object ModelName -Unique)
+$selectedGroupsToRemove = @($selectedGroupsToRemove | Sort-Object ModelName -Unique)
 
 # Also automatically add owned groups that contain selected main apps to prevent
 # foreign key errors. Framework-only selection must not auto-select its consumers.
@@ -425,14 +453,14 @@ foreach ($appObj in @($selectedAppsToRemove | Where-Object { $discoveredFramewor
     foreach ($grp in $discoveredGroups) {
         if ($selectedGroupsToRemove -notcontains $grp) {
             # Check if group references this app
-            $grpFull = Get-CMApplicationGroup -Name $grp.LocalizedDisplayName -ErrorAction SilentlyContinue
-            if ($grpFull -and $grpFull.SDMPackageXML -match [regex]::Escape($appObj.ModelName)) {
+            $grpFull = Get-CMApplicationGroup -Name $grp.LocalizedDisplayName -ErrorAction Stop
+            if (Test-CMObjectReferencesApplication $grpFull $appObj) {
                 $selectedGroupsToRemove += $grp
             }
         }
     }
 }
-$selectedGroupsToRemove = @($selectedGroupsToRemove | Select-Object -Unique)
+$selectedGroupsToRemove = @($selectedGroupsToRemove | Sort-Object ModelName -Unique)
 
 # Resolve dependency frameworks associated with the selected apps and groups.
 $selectedMainApps = @($selectedAppsToRemove | Where-Object { $discoveredFrameworks -notcontains $_ })
@@ -452,7 +480,7 @@ if ($associatedFrameworks.Count) {
             Write-Host "  [EXCLUSIVE] $($framework.LocalizedDisplayName)" -ForegroundColor Green
         }
 
-        if ($selectedAppsToRemove -contains $framework -or $removeAllDiscovered -or $IncludeFrameworks) { continue }
+        if ($RemoveStagedContent -or $selectedAppsToRemove -contains $framework -or $removeAllDiscovered -or $IncludeFrameworks) { continue }
         if ($consumers.Count -and -not $RemoveSharedFrameworks) {
             Write-Warning "'$($framework.LocalizedDisplayName)' is shared and will not be offered for deletion without -RemoveSharedFrameworks."
             continue
@@ -471,11 +499,11 @@ if ($associatedFrameworks.Count) {
 }
 
 if ($removeAllDiscovered) {
-    $selectedAppsToRemove = @($selectedAppsToRemove + $discoveredFrameworks | Select-Object -Unique)
+    $selectedAppsToRemove = @($selectedAppsToRemove + $discoveredFrameworks | Sort-Object ModelName -Unique)
 } elseif ($IncludeFrameworks) {
-    $selectedAppsToRemove = @($selectedAppsToRemove + $associatedFrameworks | Select-Object -Unique)
+    $selectedAppsToRemove = @($selectedAppsToRemove + $associatedFrameworks | Sort-Object ModelName -Unique)
 } else {
-    $selectedAppsToRemove = @($selectedAppsToRemove | Select-Object -Unique)
+    $selectedAppsToRemove = @($selectedAppsToRemove | Sort-Object ModelName -Unique)
 }
 
 # Block shared frameworks unless the operator explicitly overrides the safeguard.
@@ -538,10 +566,24 @@ if (-not $KeepFolders) {
 }
 
 if ($RemoveStagedContent) {
-    Write-Host "Staged UNC Content: Target package folders will be deleted." -ForegroundColor Red
+    if ($selectedAppsToRemove.Count -ne 1 -or $selectedAppsToRemove[0].LocalizedDisplayName -ne $AppName[0] -or
+        $selectedAppsToRemove[0].SoftwareVersion -ne $main.Identity.Version) { throw 'Ambiguous or incorrect cleanup target.' }
+    $locations = @(([xml]$selectedAppsToRemove[0].SDMPackageXML).SelectNodes("//*[local-name()='Location']") |
+        ForEach-Object { $_.InnerText.TrimEnd('\') })
+    if ($release.License -and $locations -contains "$source.licensed") { $source = "$source.licensed" }
+    if ($locations -notcontains $source) { throw 'Could not establish ownership of the exact source directory.' }
+    function Assert-SourceFiles {
+        if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked source folder.' }
+        if ([IO.Directory]::GetFileSystemEntries($source).Count -ne $expected.Count) { throw 'Unexpected source contents.' }
+        foreach ($file in $expected.Keys) {
+            if ((Get-StoreHash ([IO.Path]::Combine($source,$file))) -ne $expected[$file]) { throw "Content changed for $file" }
+        }
+    }
+    Assert-SourceFiles
+    foreach ($file in $expected.Keys) { Write-Host "Staged file selected for deletion: $source\$file" }
 }
 
-if ($selectedGroupsToRemove.Count -eq 0 -and $selectedAppsToRemove.Count -eq 0 -and $KeepFolders) {
+if ($selectedGroupsToRemove.Count -eq 0 -and $selectedAppsToRemove.Count -eq 0) {
     Write-Host "`nNo items selected for removal. Exiting." -ForegroundColor Yellow
     return
 }
@@ -570,41 +612,25 @@ if ($selectedGroupsToRemove.Count -gt 0) {
 
         # Remove active deployments on group
         try {
-            $deployments = Get-CMApplicationGroupDeployment -Name $grpName -ErrorAction SilentlyContinue
+            $deployments = Get-CMApplicationGroupDeployment -Name $grpName -ErrorAction Stop
             if ($deployments) {
                 foreach ($dep in $deployments) {
                     if ($PSCmdlet.ShouldProcess($dep.AssignmentName, "Remove Application Group Deployment")) {
-                        Remove-CMApplicationGroupDeployment -InputObject $dep -Force -ErrorAction SilentlyContinue
+                        Remove-CMApplicationGroupDeployment -InputObject $dep -Force -ErrorAction Stop
                         Write-Host "    Removed deployment: $($dep.AssignmentName)" -ForegroundColor Gray
                     }
                 }
             }
-        } catch { }
+        } catch { throw }
 
         # Remove Application Group
         if ($PSCmdlet.ShouldProcess($grpName, "Delete Application Group from MECM")) {
             try {
-                $grpDeleted = $false
-                if ($grp -and $grp.CI_ID) {
-                    try {
-                        Remove-CMApplicationGroup -Id ([int]$grp.CI_ID) -Force -ErrorAction Stop
-                        $grpDeleted = $true
-                    } catch { }
-                }
-                if (-not $grpDeleted) {
-                    try {
-                        Remove-CMApplicationGroup -InputObject $grp -Force -ErrorAction Stop
-                        $grpDeleted = $true
-                    } catch { }
-                }
-                if (-not $grpDeleted) {
-                    $strGrpName = [string]$grpName
-                    Remove-CMApplicationGroup -Name $strGrpName -Force -ErrorAction Stop
-                    $grpDeleted = $true
-                }
+                if (!$grp.CI_ID) { throw 'Missing object ID.' }
+                Remove-CMApplicationGroup -InputObject $grp -Force -ErrorAction Stop
                 Write-Host "    [DELETED] Application Group: $grpName" -ForegroundColor Green
             } catch {
-                Write-Warning "    Could not delete Application Group '$grpName': $($_.Exception.Message)"
+                throw "    Could not delete Application Group '$grpName': $($_.Exception.Message)"
             }
         }
     }
@@ -630,41 +656,26 @@ if ($selectedAppsToRemove.Count -gt 0) {
 
         # Remove active deployments on app
         try {
-            $deployments = Get-CMApplicationDeployment -Name $appName -ErrorAction SilentlyContinue
+            $deployments = Get-CMApplicationDeployment -Name $appName -ErrorAction Stop
             if ($deployments) {
                 foreach ($dep in $deployments) {
                     if ($PSCmdlet.ShouldProcess($dep.AssignmentName, "Remove Application Deployment")) {
-                        Remove-CMApplicationDeployment -InputObject $dep -Force -ErrorAction SilentlyContinue
+                        Remove-CMApplicationDeployment -InputObject $dep -Force -ErrorAction Stop
                         Write-Host "    Removed deployment: $($dep.AssignmentName)" -ForegroundColor Gray
                     }
                 }
             }
-        } catch { }
+        } catch { throw }
 
         # Remove Application
         if ($PSCmdlet.ShouldProcess($appName, "Delete Application from MECM")) {
             try {
-                $appDeleted = $false
-                if ($app -and $app.CI_ID) {
-                    try {
-                        Remove-CMApplication -Id ([int]$app.CI_ID) -Force -ErrorAction Stop
-                        $appDeleted = $true
-                    } catch { }
-                }
-                if (-not $appDeleted) {
-                    try {
-                        Remove-CMApplication -InputObject $app -Force -ErrorAction Stop
-                        $appDeleted = $true
-                    } catch { }
-                }
-                if (-not $appDeleted) {
-                    $strAppName = [string]$appName
-                    Remove-CMApplication -Name $strAppName -Force -ErrorAction Stop
-                    $appDeleted = $true
-                }
+                if (!$app.CI_ID) { throw 'Missing object ID.' }
+                Remove-CMApplication -InputObject $app -Force -ErrorAction Stop
+                if ($RemoveStagedContent) { $confirmedDeletion = $true }
                 Write-Host "    [DELETED] Application: $appName" -ForegroundColor Green
             } catch {
-                Write-Warning "    Could not delete Application '$appName': $($_.Exception.Message)"
+                throw "    Could not delete Application '$appName': $($_.Exception.Message)"
             }
         }
     }
@@ -686,10 +697,10 @@ if (-not $KeepFolders) {
         param([uint32]$ObjectType, [string]$RootFolderName)
 
         try {
-            $allNodes = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode -Filter "ObjectType = $ObjectType" -ErrorAction SilentlyContinue)
+            $allNodes = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode -Filter "ObjectType = $ObjectType" -ErrorAction Stop)
 
             # Match root folder by name - support both 'Windows Store Apps' and 'Windows Store Applications' variants
-            $rootNode = $allNodes | Where-Object { $_.ParentContainerNodeID -eq 0 -and $_.Name -like "*$RootFolderName*" } | Select-Object -First 1
+            $rootNode = $allNodes | Where-Object { $_.ParentContainerNodeID -eq 0 -and $_.Name -in @('Windows Store Apps','Windows Store Applications') } | Select-Object -First 1
             if (-not $rootNode) { return }
 
             # Build descendant list (deepest-first via post-order traversal)
@@ -716,27 +727,27 @@ if (-not $KeepFolders) {
                 # Re-query live from WMI each iteration to reflect prior deletions
                 $nodeId = [uint32]$n.ContainerNodeID
 
-                $items    = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerItem  -Filter "ContainerNodeID = $nodeId"       -ErrorAction SilentlyContinue)
-                $subNodes = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode  -Filter "ParentContainerNodeID = $nodeId"   -ErrorAction SilentlyContinue)
+                $items    = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerItem  -Filter "ContainerNodeID = $nodeId"       -ErrorAction Stop)
+                $subNodes = @(Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode  -Filter "ParentContainerNodeID = $nodeId"   -ErrorAction Stop)
 
                 if ($items.Count -eq 0 -and $subNodes.Count -eq 0) {
                     if ($PSCmdlet.ShouldProcess("$($n.Name) (ID: $nodeId)", "Delete empty console folder")) {
                         try {
                             # Use [int] cast - Remove-CMFolder -Id parameter is typed [int]
                             $nodeIdInt = [int]$nodeId
-                            $fObj = Get-CMFolder -Id $nodeIdInt -ErrorAction SilentlyContinue
+                            $fObj = Get-CMFolder -Id $nodeIdInt -ErrorAction Stop
                             if ($fObj) {
-                                Remove-CMFolder -InputObject $fObj -Force -ErrorAction SilentlyContinue
+                                Remove-CMFolder -InputObject $fObj -Force -ErrorAction Stop
                                 Write-Host "    [REMOVED FOLDER] $($n.Name)" -ForegroundColor Gray
                             } else {
                                 # Fallback: remove directly via CIM if MECM cmdlet can't find it
-                                $cimNode = Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode -Filter "ContainerNodeID = $nodeId" -ErrorAction SilentlyContinue
+                                $cimNode = Get-CimInstance -Namespace $wmiNamespace -ClassName SMS_ObjectContainerNode -Filter "ContainerNodeID = $nodeId" -ErrorAction Stop
                                 if ($cimNode) {
-                                    Remove-CimInstance -InputObject $cimNode -ErrorAction SilentlyContinue
+                                    Remove-CimInstance -InputObject $cimNode -ErrorAction Stop
                                     Write-Host "    [REMOVED FOLDER via CIM] $($n.Name)" -ForegroundColor Gray
                                 }
                             }
-                        } catch { }
+                        } catch { throw }
                     }
                 } else {
                     if ($items.Count -gt 0) {
@@ -745,7 +756,7 @@ if (-not $KeepFolders) {
                 }
             }
         } catch {
-            Write-Warning "  Folder cleanup error: $($_.Exception.Message)"
+            throw "  Folder cleanup error: $($_.Exception.Message)"
         }
     }
 
@@ -757,125 +768,21 @@ if (-not $KeepFolders) {
 }
 
 # ------------------------------------------------------------------------------
-# 8. STEP 4: Remove Staged Package Files on UNC Content Share (Optional)
-# ------------------------------------------------------------------------------
-if ($RemoveStagedContent) {
-    Write-Host "`n[4/4] Cleaning Staged UNC Content Share..." -ForegroundColor Red
 
-    $serverName = if (-not [string]::IsNullOrWhiteSpace($SiteServer) -and $SiteServer -ne 'localhost') {
-        $SiteServer
-    } else {
-        $env:COMPUTERNAME
+# Re-query all application sources after successful MECM deletion. No recursion.
+if ($RemoveStagedContent -and !$WhatIfPreference) {
+    if (!$confirmedDeletion) { throw 'Application deletion was not confirmed. Source retained.' }
+    foreach ($item in @(Get-CMApplication -ErrorAction Stop)) {
+        if (!$item.SDMPackageXML -or $item.ModelName -eq $selectedAppsToRemove[0].ModelName -or
+            ([string]$item.SDMPackageXML).IndexOf($source,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw 'Application inventory incomplete or content still referenced. Source retained.'
+        }
     }
-
-    $localNames = @('.', 'localhost', $env:COMPUTERNAME)
-    if ($env:COMPUTERNAME) { $localNames += "$($env:COMPUTERNAME).$env:USERDNSDOMAIN" }
-    $isLocal = $localNames -contains $serverName
-
-    $discoveredDefaultShare = $null
-    try {
-        $availableShares = if ($isLocal) {
-            @(Get-SmbShare -ErrorAction SilentlyContinue)
-        } else {
-            @(Get-SmbShare -CimSession $serverName -ErrorAction SilentlyContinue)
-        }
-
-        $soft = $availableShares | Where-Object { $_.Name -ieq 'Software' } | Select-Object -First 1
-        if ($soft) {
-            $discoveredDefaultShare = "\\$serverName\$($soft.Name)\Microsoft\Windows Store Apps"
-        }
-
-        if (-not $discoveredDefaultShare) {
-            $candidateShareNames = @('Packages$', 'Packages', 'Sources$', 'Sources', 'Applications$', 'Applications', 'Apps$', 'Apps')
-            foreach ($cName in $candidateShareNames) {
-                $matchedShare = $availableShares | Where-Object { $_.Name -ieq $cName } | Select-Object -First 1
-                if ($matchedShare) {
-                    $baseUnc = "\\$serverName\$($matchedShare.Name)"
-                    if (Test-Path -LiteralPath "$baseUnc\Sources\Applications") {
-                        $discoveredDefaultShare = "$baseUnc\Sources\Applications\Microsoft\Windows Store Apps"
-                        break
-                    } elseif (Test-Path -LiteralPath "$baseUnc\Applications") {
-                        $discoveredDefaultShare = "$baseUnc\Applications\Microsoft\Windows Store Apps"
-                        break
-                    } elseif (Test-Path -LiteralPath $baseUnc) {
-                        $discoveredDefaultShare = "$baseUnc\Microsoft\Windows Store Apps"
-                        break
-                    }
-                }
-            }
-        }
-    } catch { }
-
-    if (-not $discoveredDefaultShare) {
-        $discoveredDefaultShare = "\\$serverName\Software\Microsoft\Windows Store Apps"
-    }
-
-    $defaultShare = $discoveredDefaultShare
-    $targetShare = if (-not [string]::IsNullOrWhiteSpace($ContentShare)) { $ContentShare } else { $defaultShare }
-
-    Write-Host "  Target UNC Share: $targetShare" -ForegroundColor Cyan
-
-    $contentExists = [System.IO.Directory]::Exists($targetShare)
-    if (-not $contentExists -and (Test-Path -LiteralPath $targetShare)) {
-        $contentExists = $true
-    }
-
-    if ($contentExists) {
-        if ($removeAllDiscovered) {
-            # Wipe subfolders in share
-            Get-ChildItem -Path "Microsoft.PowerShell.Core\FileSystem::$targetShare" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($PSCmdlet.ShouldProcess($_.FullName, "Delete staged content folder")) {
-                    try {
-                        [System.IO.Directory]::Delete($_.FullName, $true)
-                        Write-Host "    [DELETED CONTENT] $($_.Name)" -ForegroundColor Green
-                    } catch {
-                        try {
-                            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
-                            Write-Host "    [DELETED CONTENT] $($_.Name)" -ForegroundColor Green
-                        } catch {
-                            Write-Warning "    Could not delete '$($_.FullName)': $($_.Exception.Message)"
-                        }
-                    }
-                }
-            }
-        } else {
-            # Target specific application folders
-            foreach ($app in $selectedAppsToRemove) {
-                $rawName = ($app.LocalizedDisplayName -replace '\s*\((x64|x86|arm64|neutral)\)$', '').Trim()
-                $targetAppFolder = Join-Path $targetShare $rawName
-                if ([System.IO.Directory]::Exists($targetAppFolder)) {
-                    if ($PSCmdlet.ShouldProcess($targetAppFolder, "Delete staged app content")) {
-                        try {
-                            [System.IO.Directory]::Delete($targetAppFolder, $true)
-                            Write-Host "    [DELETED CONTENT] $rawName" -ForegroundColor Green
-                        } catch {
-                            try { Remove-Item -LiteralPath $targetAppFolder -Recurse -Force -ErrorAction SilentlyContinue } catch { }
-                        }
-                    }
-                }
-                # Check _Frameworks
-                $fwFolder = Join-Path (Join-Path $targetShare '_Frameworks') $rawName
-                if ([System.IO.Directory]::Exists($fwFolder)) {
-                    if ($PSCmdlet.ShouldProcess($fwFolder, "Delete staged framework content")) {
-                        try {
-                            [System.IO.Directory]::Delete($fwFolder, $true)
-                            Write-Host "    [DELETED CONTENT] _Frameworks\$rawName" -ForegroundColor Green
-                        } catch {
-                            try { Remove-Item -LiteralPath $fwFolder -Recurse -Force -ErrorAction SilentlyContinue } catch { }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        Write-Host "  Content Share path not accessible: $targetShare" -ForegroundColor DarkGray
+    if ($PSCmdlet.ShouldProcess($source,'Delete only the listed verified application files')) {
+        Assert-SourceFiles
+        foreach ($file in $expected.Keys) { [IO.File]::Delete([IO.Path]::Combine($source,$file)) }
+        [IO.Directory]::Delete($source,$false)
     }
 }
-
-# ------------------------------------------------------------------------------
-# 9. Summary Completion
-# ------------------------------------------------------------------------------
-Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host "                CLEANUP COMPLETE                          " -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "MECM test environment successfully cleaned.`n" -ForegroundColor Green
+if ($WhatIfPreference) { Write-Host 'Preview only. No content or objects removed.' }
+else { Write-Host 'Removal processing finished. Review the item results above.' }

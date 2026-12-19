@@ -16,83 +16,33 @@ In this lab, a firewall rule blocked outbound internet access, but CLIENT1 could
 
 ## 1. Get the tools
 
-- The [Windows Store Offline Environments repository](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments) contains the download and publishing scripts. The video used v2.3 ([commit cd477be](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/tree/cd477be)). Record which release you use.
-- [PackageManifest.ps1](PackageManifest.ps1) comes with this guide. Save it as `C:\StoreApps\PackageManifest.ps1`.
-- Check that each app permits your intended deployment. The toolkit's MIT license covers the scripts, but each app has its own terms. Windows Terminal is open source under the MIT license.
+Keep the current toolkit folder together. On the connected Windows 11 computer, confirm Store eligibility and licensing as in [Part 1](Part-1-New-Install-Guide.md#1-get-the-tools). Check the stable Terminal ID in WinGet before downloading.
 
 ```powershell
-Set-Location 'C:\StoreApps\Windows-Store-Offline-Environments-master'
-# Only after reviewing and trusting this download
-Get-ChildItem -Recurse -File | Unblock-File
-.\Download-StoreApp.ps1
+winget search "Windows Terminal" --source msstore
+$result = .\Download-StoreApp.ps1 -Id 9N0DX20HK701 -Arch x64
+$result | Format-List Directory, ManifestHash
 ```
-
-Type `Windows Terminal`, press Enter on a blank line, and pick **[1] Windows Terminal (9N0DX20HK701)**. By default, the script keeps the highest version returned for each package and architecture (x64 and neutral). It doesn't check every client's OS for compatibility. In the recorded run it found three packages:
-
-- `Microsoft.WindowsTerminal_3001.25.3131.0_neutral_~_8wekyb3d8bbwe.msixbundle`
-- `Microsoft.UI.Xaml.2.8_8.2501.31001.0_x64__8wekyb3d8bbwe.appx`
-- `Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64__8wekyb3d8bbwe.appx`
-
-They were saved to `StoreDownloads\Windows Terminal\3001.25.3131.0`.
 
 ## 2. Verify before transfer
 
-On the connected staging computer. **Optional:** check each package's signature and publisher first (the first command below). The SHA-256 manifest is what confirms the transferred files match what you downloaded.
-
-```powershell
-$dir = '.\StoreDownloads\Windows Terminal\3001.25.3131.0'
-Get-ChildItem "$dir\*" -Include *.appx,*.msix,*.appxbundle,*.msixbundle |
-  Get-AuthenticodeSignature |
-  Format-Table Status, @{n='File';e={Split-Path $_.Path -Leaf}},
-    @{n='Signer';e={$_.SignerCertificate.Subject -replace ',.*'}} -AutoSize
-
-& 'C:\StoreApps\PackageManifest.ps1' -Mode Create -Directory $dir
-(Get-FileHash (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash   # record through a separate, authenticated channel
-```
-
-All three packages showed **Valid** and **CN=Microsoft Corporation**. Create writes `manifest-sha256.csv` into the version folder. Never recreate the manifest on the receiving side, because that would hide changes.
-
-In the video, Verify passed. Then, on a scratch copy, I renamed one framework file without changing its contents and ran Verify again. It reported a **Found** name and an **Expected** name, then threw an error. I published from the untouched original folder. In production, publish from the verified received copy, as in step 3.
+Check the package identity and bundle version. Transfer the whole release and send the trusted hash separately. Older video folders lack the acquisition receipt. Use a new WinGet download for the current publisher.
 
 ## 3. Publish the upgrade
 
-Run this on the publishing machine. It needs the reviewed toolkit, PackageManifest.ps1, the Configuration Manager console module and the SDK. Use a fresh, flat folder for the received files.
+Review every existing deployment before changing an application in place. An already deployed group can deliver the upgraded member to its existing collection. Use isolated pilot objects for the first test.
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$tools     = 'C:\StoreApps\Windows-Store-Offline-Environments-master'
-$dir       = 'C:\Transfer\Terminal'          # the received, flat version folder
-$publisher = Join-Path $tools 'Publish-MECMStoreApp.ps1'
-
-$trusted = (Read-Host 'Manifest SHA-256 from the authenticated staging record').Trim()
-$actual  = (Get-FileHash -LiteralPath (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash
-if ($actual -ne $trusted) { throw 'Stop. Manifest authentication failed.' }
-& 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
-
-& $publisher -PackagePath $dir -WhatIf
+$dir = Read-Host 'Received version folder'
+$trusted = Read-Host 'Trusted SHA-256 from the staging PC'
+$share = Read-Host 'Existing dedicated UNC subfolder'
+$publish = @{ PackagePath=$dir; ManifestHash=$trusted; ContentShare=$share; Arch='x64' }
+.\Publish-MECMStoreApp.ps1 @publish -WhatIf
+# After reviewing the plan and all current deployments
+.\Publish-MECMStoreApp.ps1 @publish -UpdateExisting
 ```
 
-Stop on any error. The publisher changes location to the site drive and doesn't change back. That's why the commands above use full paths.
-
-- **Content share.** Use an approved source share. The script can create the share, or add **Everyone: Read** and **BUILTIN\Administrators: Change** at the share level. Review the whole share's access rules with its owner before publishing, and stop if the grants exceed policy. NTFS permissions still apply.
-- **Already staged.** The script skips an existing staged file when its length matches. That isn't a hash check. Before reusing staged content, compare it against the authenticated hashes.
-- **WhatIf caveat.** The preview said it *would create* `Microsoft.WindowsTerminal` and printed Success, even though Terminal already existed in MECM. WhatIf doesn't connect to the site, so confirm what the real run does.
-- **Real run without `-UpdateExisting`.** The frameworks were reused. The run created `Microsoft.WindowsTerminal 3001.25.3131.0 - Application Group`, containing the existing UWPDesktop, XAML and Terminal applications. It staged the new bundle, but Terminal's deployment type still pointed at 3001.24.11911.0. It ended with "ACTION REQUIRED – NEWER PACKAGES STAGED BUT NOT PUBLISHED".
-- **Frameworks.** For a *new* framework app, v2.3 creates a script deployment type that checks the provisioned version and architecture and accepts that version or newer. A *reused* framework app keeps whatever detection it already has. In Part 1, the run warned that both VCLibs apps kept exact-version detection. Inspect each reused framework's deployment types, and test a client with newer libraries. Rerunning with `-UpdateExisting` at the same version won't convert it.
-
-**Before you change the existing app,** list every deployment of Terminal and of its group, and every version of the app and its frameworks. `-UpdateExisting` matches by name and acts on any version difference, newer or older. It can repoint a shared app or framework to an older build, and it can replace a framework's native AppX deployment type with a script type (publisher [lines 785–794](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/master/Publish-MECMStoreApp.ps1) and [1378–1390](https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/master/Publish-MECMStoreApp.ps1)). Every deployment that references a changed app picks up the change.
-
-Pick one option:
-
-1. **Update in place** (what the video does, in a lab where the group is Required for All Systems):
-
-   ```powershell
-   & $publisher -PackagePath $dir -UpdateExisting
-   ```
-
-   The script reported `Version change detected ... 3001.24.11911.0 -> 3001.25.3131.0`, updated the deployment type's content location and software version, and reminded me to redistribute content.
-
-2. **New application with supersedence** (to pilot first). Create a separate application, and on its Supersedence tab, map the old deployment type to the new one. For this same-app upgrade, normally leave Uninstall clear. Include the frameworks, deploy only to the pilot, and review any overlapping Required deployments. A new group that references the old app gives you no isolation. See [Revise and supersede applications](https://learn.microsoft.com/en-us/intune/configmgr/apps/deploy-use/revise-and-supersede-applications).
+The publisher refuses downgrades and unmarked applications. Converting an existing native type to a licensed script requires a separate `-ConvertDeploymentType` decision. Review each affected type first. Verify version, source path, application group members and the installation command before distributing.
 
 ## 4. Deliver it to the client
 

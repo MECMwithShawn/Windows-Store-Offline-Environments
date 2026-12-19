@@ -1,29 +1,22 @@
-COMMANDS FOR THE VIDEO WORKFLOW (copy and paste; a few are tidied up from what's typed on screen)
+Current toolkit commands for Part 2
 
-Toolkit: https://github.com/MECMwithShawn/Windows-Store-Offline-Environments
-Hash helper: PackageManifest.ps1 (save as C:\StoreApps\PackageManifest.ps1): https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/master/docs/video-guides/PackageManifest.ps1
+Connected staging PC, from the reviewed toolkit folder
+winget search "Windows Terminal" --source msstore
+$result = .\Download-StoreApp.ps1 -Id 9N0DX20HK701 -Arch x64
+$result | Format-List Directory, ManifestHash
 
-1) Download the new release (connected computer, PowerShell as admin)
-cd C:\StoreApps\Windows-Store-Offline-Environments-master
-Get-ChildItem -Recurse -File | Unblock-File
-.\Download-StoreApp.ps1
+Transfer the whole release folder. Protect the manifest hash separately.
 
-2) Optional: check signatures (change the folder to the version you downloaded)
-$dir = '.\StoreDownloads\Windows Terminal\3001.25.3131.0'
-Get-ChildItem "$dir\*" -Include *.appx,*.msix,*.appxbundle,*.msixbundle | Get-AuthenticodeSignature | Format-Table Status, @{n='File';e={Split-Path $_.Path -Leaf}}, @{n='Signer';e={$_.SignerCertificate.Subject -replace ',.*'}} -AutoSize
+MECM console computer, from the toolkit folder
+$dir = Read-Host 'Received version folder'
+$trusted = Read-Host 'Trusted SHA-256 from the staging PC'
+$share = Read-Host 'Existing dedicated UNC subfolder'
+$publish = @{ PackagePath=$dir; ManifestHash=$trusted; ContentShare=$share; Arch='x64' }
+.\Publish-MECMStoreApp.ps1 @publish -WhatIf
+# After reviewing the plan and all current deployments
+.\Publish-MECMStoreApp.ps1 @publish -UpdateExisting
 
-3) Record SHA-256 hashes before transfer, then verify after
-& 'C:\StoreApps\PackageManifest.ps1' -Mode Create -Directory $dir
-(Get-FileHash (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash
-# record that hash through a separate channel; on the far side, point $dir at the received folder:
-& 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
-
-4) Publish the upgrade (site server, publish from the verified folder)
-.\Publish-MECMStoreApp.ps1 -PackagePath $dir -WhatIf
-.\Publish-MECMStoreApp.ps1 -PackagePath $dir -UpdateExisting
-# -UpdateExisting changes the existing app in place. Review its deployments and pilot first in production.
-# Then redistribute content and check distribution status.
-
+Recorded pilot example
 5) On the client
 Get-AppxPackage -Name Microsoft.WindowsTerminal | Select-Object Name, Version
 # After the upgrade, a signed-in user moves to the new version the next time they start the app. Check the machine:

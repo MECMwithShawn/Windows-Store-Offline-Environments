@@ -1,5 +1,7 @@
 # Lessons Learned: MECM Store App Offline Environments
 
+> **Historical v2 reference.** This document describes the earlier implementation. Use the [current WinGet instructions](README.md) for acquisition, transfer, publishing and cleanup. Reassess the current scripts before approval.
+
 This document serves as a technical post-mortem and knowledge base, capturing the undocumented edge-cases, workarounds, and hard lessons learned while building this offline Store App deployment toolkit.
 
 ---

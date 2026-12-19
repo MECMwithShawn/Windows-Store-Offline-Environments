@@ -46,7 +46,7 @@ function Get-AppInstallerPackages {
     # Main and Bundle are listed separately; a plain Get-AppxPackage hides the bundle.
     $all = @()
     foreach ($type in 'Bundle', 'Main') {
-        $all += @(Get-AppxPackage -AllUsers -Name $AppName -PackageTypeFilter $type -ErrorAction SilentlyContinue |
+        $all += @(Get-AppxPackage -AllUsers -Name $AppName -PackageTypeFilter $type -ErrorAction Stop |
                   ForEach-Object { [pscustomobject]@{ Type = $type; Package = $_ } })
     }
     return $all
@@ -141,19 +141,20 @@ catch {
 finally {
     # --- 4. Remove the markers so App Installer can be installed again ---------
     foreach ($key in $Markers) {
-        Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($sidKey in @(Get-ChildItem -LiteralPath $EolRoot -ErrorAction SilentlyContinue)) {
-        if (-not (Get-ChildItem -LiteralPath $sidKey.PSPath -ErrorAction SilentlyContinue)) {
-            Remove-Item -LiteralPath $sidKey.PSPath -Force -ErrorAction SilentlyContinue
-        }
+        try { Remove-Item -LiteralPath $key -Force -ErrorAction Stop }
+        catch { $Problems += "Marker cleanup failed for $key - $($_.Exception.Message)" }
     }
 }
 
 # --- 5. Verify -----------------------------------------------------------------
-$leftPkgs = @(Get-AppInstallerPackages)
-$leftProv = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $AppName })
-$leftEol  = @(Get-ChildItem -LiteralPath $EolRoot -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like "$AppName*" })
+try {
+    $leftPkgs = @(Get-AppInstallerPackages)
+    $leftProv = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object { $_.DisplayName -eq $AppName })
+    $leftEol  = @($Markers | Where-Object { Test-Path -LiteralPath $_ -ErrorAction Stop })
+} catch {
+    Write-Output "FAILED: Could not verify package inventory. $($_.Exception.Message)"
+    Exit-Script 1
+}
 
 foreach ($f in $leftPkgs) {
     $users = ($f.Package.PackageUserInformation | ForEach-Object { "$($_.UserSecurityId.Sid)=$($_.InstallState)" }) -join ','
@@ -163,7 +164,7 @@ foreach ($p in $leftProv) { Write-Output "STILL PROVISIONED: $($p.PackageName)" 
 foreach ($e in $leftEol)  { Write-Output "MARKER NOT CLEANED: $($e.Name)" }
 foreach ($x in $Problems) { Write-Output "PROBLEM: $x" }
 
-if ($leftPkgs.Count -gt 0 -or $leftProv.Count -gt 0) {
+if ($leftPkgs.Count -or $leftProv.Count -or $leftEol.Count -or $Problems.Count) {
     Write-Output 'FAILED: App Installer (winget) removal incomplete.'
     Exit-Script 1
 }
