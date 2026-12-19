@@ -1,0 +1,47 @@
+COMMANDS FOR THE VIDEO WORKFLOW (copy and paste; a few are tidied up from what's typed on screen)
+
+Toolkit: https://github.com/MECMwithShawn/Windows-Store-Offline-Environments
+Hash helper: PackageManifest.ps1 (save as C:\StoreApps\PackageManifest.ps1): https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/master/docs/video-guides/PackageManifest.ps1
+
+1) Download the new release (connected computer, PowerShell as admin)
+cd C:\StoreApps\Windows-Store-Offline-Environments-master
+Get-ChildItem -Recurse -File | Unblock-File
+.\Download-StoreApp.ps1
+
+2) Optional: check signatures (change the folder to the version you downloaded)
+$dir = '.\StoreDownloads\Windows Terminal\3001.25.3131.0'
+Get-ChildItem "$dir\*" -Include *.appx,*.msix,*.appxbundle,*.msixbundle | Get-AuthenticodeSignature | Format-Table Status, @{n='File';e={Split-Path $_.Path -Leaf}}, @{n='Signer';e={$_.SignerCertificate.Subject -replace ',.*'}} -AutoSize
+
+3) Record SHA-256 hashes before transfer, then verify after
+& 'C:\StoreApps\PackageManifest.ps1' -Mode Create -Directory $dir
+(Get-FileHash (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash
+# record that hash through a separate channel; on the far side, point $dir at the received folder:
+& 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
+
+4) Publish the upgrade (site server, publish from the verified folder)
+.\Publish-MECMStoreApp.ps1 -PackagePath $dir -WhatIf
+.\Publish-MECMStoreApp.ps1 -PackagePath $dir -UpdateExisting
+# -UpdateExisting changes the existing app in place. Review its deployments and pilot first in production.
+# Then redistribute content and check distribution status.
+
+5) On the client
+Get-AppxPackage -Name Microsoft.WindowsTerminal | Select-Object Name, Version
+# After the upgrade, a signed-in user moves to the new version the next time they start the app. Check the machine:
+Get-AppxPackage -AllUsers -Name Microsoft.WindowsTerminal | Select-Object Name, Version
+Test-NetConnection www.microsoft.com -Port 443 -InformationLevel Quiet
+Test-NetConnection CM1 -Port 80 -InformationLevel Quiet
+control smscfgrc
+# Actions tab: Machine Policy Retrieval and Evaluation, then Application Deployment Evaluation
+
+6) Client logs (C:\Windows\CCM\Logs)
+C:\Windows\CCM\CMTrace.exe C:\Windows\CCM\Logs\AppDiscovery.log
+C:\Windows\CCM\CMTrace.exe C:\Windows\CCM\Logs\ContentTransferManager.log
+C:\Windows\CCM\CMTrace.exe C:\Windows\CCM\Logs\AppEnforce.log
+
+7) AppX event 400 (package registration)
+Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Id = 400; StartTime = (Get-Date).AddHours(-2) } | Where-Object Message -like '*WindowsTerminal_3001.25*' | Select-Object TimeCreated, Id, Message | Format-List
+
+8) Server log: distmgr.log (Logs folder under the Configuration Manager install directory)
+& "C:\Program Files\Microsoft Configuration Manager\tools\cmtrace.exe" "C:\Program Files\Microsoft Configuration Manager\Logs\distmgr.log"
+
+Replace CM1 and the paths with your own.

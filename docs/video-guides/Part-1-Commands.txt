@@ -1,0 +1,52 @@
+COMMANDS FOR THE VIDEO WORKFLOW (copy and paste; a few are tidied up from what's typed on screen)
+
+Toolkit (video used v2.4): https://github.com/MECMwithShawn/Windows-Store-Offline-Environments
+Hash helper: PackageManifest.ps1 (save as C:\StoreApps\PackageManifest.ps1): https://github.com/MECMwithShawn/Windows-Store-Offline-Environments/blob/master/docs/video-guides/PackageManifest.ps1
+
+1) Get the toolkit and download the app with its Store license (connected Windows 11 computer, PowerShell as admin)
+cd C:\StoreApps\Windows-Store-Offline-Environments-master
+Get-ChildItem -Recurse -File | Unblock-File
+Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # if scripts are blocked
+winget --version   # -WithLicense needs 1.8 or later; see the guide to update a fresh Windows 11
+.\Download-StoreApp.ps1 -WithLicense
+# -WithLicense runs winget download -s msstore: use your organization's Entra work account
+# (Global, User or License Administrator), not a personal Microsoft account.
+
+2) Optional: check package signatures (change the folder to the version you downloaded)
+$dir = '.\StoreDownloads\Microsoft Journal\1.25336.1113.0'
+Get-ChildItem "$dir\*" -Include *.appx,*.msix,*.appxbundle,*.msixbundle | Get-AuthenticodeSignature | Format-Table Status, @{n='File';e={Split-Path $_.Path -Leaf}}, @{n='Signer';e={$_.SignerCertificate.Subject -replace ',.*'}} -AutoSize
+
+3) Record SHA-256 hashes before transfer (packages and license), then verify after
+& 'C:\StoreApps\PackageManifest.ps1' -Mode Create -Directory $dir
+(Get-FileHash (Join-Path $dir 'manifest-sha256.csv') -Algorithm SHA256).Hash
+# record that hash through a separate channel; on the far side, point $dir at the received folder:
+& 'C:\StoreApps\PackageManifest.ps1' -Mode Verify -Directory $dir
+
+4) Publish to MECM (site server, publish from the verified folder)
+.\Publish-MECMStoreApp.ps1 -PackagePath $dir -WhatIf
+.\Publish-MECMStoreApp.ps1 -PackagePath $dir
+# With the license in the folder, Journal gets a "Script (version or newer)" deployment type
+# that installs with -LicensePath; the summary's StoreLicense column shows Yes.
+
+5) Pilot collection (from your site drive)
+# Clients need PowerShell execution policy = Bypass for the unsigned detection scripts (a new site defaults to All Signed):
+Set-CMClientSettingComputerAgent -DefaultSetting -PowerShellExecutionPolicy Bypass
+New-CMDeviceCollection -Name 'Microsoft Journal - Pilot' -LimitingCollectionName 'All Systems' | Select-Object Name, CollectionID
+Add-CMDeviceCollectionDirectMembershipRule -CollectionName 'Microsoft Journal - Pilot' -ResourceId (Get-CMDevice -Name CLIENT4).ResourceID
+Get-CMDeviceCollectionDirectMembershipRule -CollectionName 'Microsoft Journal - Pilot' | Select-Object RuleName, ResourceID
+
+6) On the client: block the internet (lab example, site systems on 10.0.0.0/24), confirm it's offline, then check the install
+New-NetFirewallRule -DisplayName 'Lab - block internet' -Direction Outbound -Action Block -RemoteAddress 0.0.0.0-9.255.255.255,10.0.1.0-255.255.255.255
+Test-NetConnection www.microsoft.com -Port 443 -InformationLevel Quiet
+Test-NetConnection CM1 -Port 80 -InformationLevel Quiet
+(Get-AppxPackage -Name *Journal*).Count   # 0 before the install
+# Install from Software Center, then:
+Get-AppxPackage -Name *Journal* | Select-Object Name, Version, SignatureKind
+(Get-AppxPackage -Name *Journal*).Dependencies | Select-Object Name, Version
+# Then launch it from Start.
+
+7) If an app installs but won't open offline: latest activation event
+Get-WinEvent -LogName Microsoft-Windows-TWinUI/Operational -MaxEvents 1 | Format-List TimeCreated, Message
+# 0x803FB017 = no Store license: download it with -WithLicense, remove the unlicensed copy, redeploy.
+
+Replace CM1, CLIENT4 and the collection name with your own.
